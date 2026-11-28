@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isSlackAuthInvalidationCode } from "../helper/client.js";
+import { type SlackCaptureReport, slackCaptureCode } from "./capture-diagnostics.js";
 
 function credentialPairKey(token: string, cookie: string, teamId: string): string {
   return createHash("sha256")
@@ -9,22 +10,31 @@ function credentialPairKey(token: string, cookie: string, teamId: string): strin
 
 export class SlackSessionVerificationError extends Error {}
 
+interface TeamBackoff {
+  retryAt: number;
+  failures: number;
+}
+
+/**
+ * What a sign-in has learned so far about each credential pair and workspace. Backoff is kept
+ * per workspace: several can be open in one sign-in window, and one that Slack keeps refusing
+ * must not hold up another that is fine.
+ */
 export class SlackVerificationState {
   private readonly rejected = new Set<string>();
-  private retryAt = 0;
-  private failures = 0;
+  private readonly backoff = new Map<string, TeamBackoff>();
   constructor(
     private readonly clock: () => number = Date.now,
-    private readonly report: (event: "session_cookie_returned") => void = () => {},
+    private readonly report: SlackCaptureReport = () => {},
   ) {}
 
-  observeResponse(response: Response): void {
+  observeResponse(response: Response, teamId: string): void {
     if (response.headers.getSetCookie().some((cookie) => /^d=/i.test(cookie)))
-      this.report("session_cookie_returned");
+      this.report("session_cookie_returned", { team: teamId });
   }
 
-  ready(): boolean {
-    return this.clock() >= this.retryAt;
+  ready(teamId: string): boolean {
+    return this.clock() >= (this.backoff.get(teamId)?.retryAt ?? 0);
   }
   wasRejected(key: string): boolean {
     return this.rejected.has(key);
@@ -32,17 +42,22 @@ export class SlackVerificationState {
   rejectPair(token: string, cookie: string, teamId: string): void {
     this.reject(credentialPairKey(token, cookie, teamId));
   }
-  reject(key: string): void {
+  reject(key: string, teamId?: string, code?: string): void {
     this.rejected.add(key);
     if (this.rejected.size > 256) this.rejected.delete(this.rejected.values().next().value!);
+    if (teamId) this.report("provider_rejected", { team: teamId, code });
   }
-  defer(retryAfter?: string | null): void {
-    this.failures = Math.min(this.failures + 1, 6);
+  defer(teamId: string, code: string, retryAfter?: string | null): void {
+    const failures = Math.min((this.backoff.get(teamId)?.failures ?? 0) + 1, 6);
     const requested = retryAfter == null ? NaN : Number(retryAfter) * 1000;
     const delay = Number.isFinite(requested)
       ? Math.max(1000, requested)
-      : Math.min(30_000, 1000 * 2 ** this.failures);
-    this.retryAt = this.clock() + delay;
+      : Math.min(30_000, 1000 * 2 ** failures);
+    this.backoff.set(teamId, { retryAt: this.clock() + delay, failures });
+    this.report("provider_error", { team: teamId, code });
+  }
+  accepted(teamId: string): void {
+    this.backoff.delete(teamId);
   }
 }
 
@@ -67,7 +82,7 @@ export async function verifySlackSession(
   fetchImpl: typeof fetch = fetch,
   state = new SlackVerificationState(),
 ): Promise<VerifiedSlackSession | null> {
-  if (!state.ready()) return null;
+  if (!state.ready(expectedTeamId)) return null;
   const candidates = [
     ...new Set(
       cookies
@@ -95,14 +110,14 @@ export async function verifySlackSession(
         signal: AbortSignal.timeout(5_000),
       });
     } catch {
-      state.defer();
+      state.defer(expectedTeamId, "network");
       throw new SlackSessionVerificationError(
         "Slack credential verification request failed; retry connecting",
       );
     }
-    state.observeResponse(response);
+    state.observeResponse(response, expectedTeamId);
     if (!response.ok) {
-      state.defer(response.headers.get("retry-after"));
+      state.defer(expectedTeamId, `http_${response.status}`, response.headers.get("retry-after"));
       throw new SlackSessionVerificationError(
         `Slack credential verification failed (HTTP ${response.status}); retry connecting`,
       );
@@ -114,17 +129,18 @@ export async function verifySlackSession(
         throw new SlackSessionVerificationError();
       result = body as Record<string, unknown>;
     } catch {
-      state.defer();
+      state.defer(expectedTeamId, "invalid_response");
       throw new SlackSessionVerificationError(
         "Slack credential verification returned an invalid response",
       );
     }
     if (result.ok !== true) {
+      const code = slackCaptureCode(result.error, "unknown_error");
       if (isSlackAuthInvalidationCode(String(result.error))) {
-        state.reject(key);
+        state.reject(key, expectedTeamId, code);
         continue;
       }
-      state.defer(response.headers.get("retry-after"));
+      state.defer(expectedTeamId, code, response.headers.get("retry-after"));
       throw new SlackSessionVerificationError(
         "Slack credential verification was not successful; retry connecting",
       );
@@ -134,9 +150,12 @@ export async function verifySlackSession(
       typeof result.user_id !== "string" ||
       !result.user_id
     ) {
+      // Expected when several workspaces share the window: a token answers for its own
+      // workspace whatever `team_id` asks for, so this pair is simply not the one wanted.
       state.reject(key);
       continue;
     }
+    state.accepted(expectedTeamId);
     return {
       cookie,
       teamId: expectedTeamId,

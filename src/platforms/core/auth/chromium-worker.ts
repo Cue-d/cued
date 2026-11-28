@@ -13,6 +13,10 @@ import { captureLinkedInSessionData } from "../../linkedin/auth/realtime-capture
 import { buildLinkedInRealtimeAuthResult } from "../../linkedin/auth/session-store.js";
 import { SlackCaptureConfirmation } from "../../slack/auth/capture-confirmation.js";
 import {
+  createSlackCaptureReporter,
+  type SlackCaptureReport,
+} from "../../slack/auth/capture-diagnostics.js";
+import {
   isSlackApiTokenRequest,
   SlackRequestTokenCapture,
 } from "../../slack/auth/request-capture.js";
@@ -266,6 +270,10 @@ function firstOpenPage(context: BrowserContext): Page | null {
   return null;
 }
 
+function slackTeamIdFromUrl(url: string): string | undefined {
+  return /^https:\/\/app\.slack\.com\/client\/([TE][A-Z0-9]+)/.exec(url)?.[1];
+}
+
 function isSlackWorkspaceUrl(url: string): boolean {
   return (
     url.startsWith("https://app.slack.com") ||
@@ -334,8 +342,9 @@ async function extractSlackAuth(
   requestTokens: SlackRequestTokenCapture,
   verificationState: SlackVerificationState,
   confirmation: SlackCaptureConfirmation,
+  report: SlackCaptureReport,
 ): Promise<ExtractedAuth | null> {
-  if (!confirmation.ready() || !isSlackWorkspaceUrl(page.url())) {
+  if (!isSlackWorkspaceUrl(page.url())) {
     return null;
   }
 
@@ -346,8 +355,19 @@ async function extractSlackAuth(
   const explicitAccount =
     accountKey !== "default" && !accountKey.startsWith(SLACK_PENDING_ACCOUNT_KEY_PREFIX);
   const expectedTeamId = explicitAccount ? accountKey : team?.teamId;
-  if (!expectedTeamId) return null;
+  if (!expectedTeamId) {
+    report("no_workspace_token", { team: slackTeamIdFromUrl(page.url()) });
+    return null;
+  }
+  report("workspace_open", { team: expectedTeamId });
+  // Each workspace waits out its own failures, so one that keeps failing cannot hold up
+  // another open in the same window.
+  if (!confirmation.ready(expectedTeamId)) return null;
   const cookies = await context.cookies(["https://slack.com", "https://app.slack.com", page.url()]);
+  if (!cookies.some((cookie) => cookie.name === "d" && cookie.value)) {
+    report("no_session_cookie", { team: expectedTeamId });
+    return null;
+  }
   const tokens = [...new Set([...requestTokens.candidates(), ...(team ? [team.token] : [])])].slice(
     0,
     5,
@@ -527,6 +547,7 @@ async function maybeExtractAuth(
   requestTokens: SlackRequestTokenCapture,
   verificationState: SlackVerificationState,
   confirmation: SlackCaptureConfirmation,
+  report: SlackCaptureReport,
 ): Promise<ExtractedAuth | null> {
   switch (args.platform) {
     case "slack":
@@ -537,6 +558,7 @@ async function maybeExtractAuth(
         requestTokens,
         verificationState,
         confirmation,
+        report,
       );
     case "discord":
       return extractDiscordAuth(context, page, args.accountKey);
@@ -587,9 +609,9 @@ async function run(): Promise<void> {
   let context: BrowserContext | null = null;
   let browser: AuthBrowser | null = null;
   const requestTokens = new SlackRequestTokenCapture();
-  const reportCaptureDiagnostic = (event: string) => {
-    process.stderr.write(`${JSON.stringify({ provider: "slack", captureDiagnostic: event })}\n`);
-  };
+  const reportCaptureDiagnostic = createSlackCaptureReporter((line) => {
+    process.stderr.write(`${line}\n`);
+  });
   const verificationState = new SlackVerificationState(Date.now, reportCaptureDiagnostic);
   const confirmation = new SlackCaptureConfirmation(reportCaptureDiagnostic);
   let detachSlackCapture: (() => void) | null = null;
@@ -682,11 +704,20 @@ async function run(): Promise<void> {
             requestTokens,
             verificationState,
             confirmation,
+            reportCaptureDiagnostic,
           );
           if (!extracted) {
             continue;
           }
-          storeInKeychain(extracted.keychainService, extracted.keychainAccount, extracted.secret);
+          try {
+            storeInKeychain(extracted.keychainService, extracted.keychainAccount, extracted.secret);
+          } catch {
+            // The error can quote the command line, which holds the secret: report the step only.
+            if (args.platform === "slack") {
+              reportCaptureDiagnostic("store_failed", { team: extracted.keychainAccount });
+            }
+            throw new Error(`Could not save the ${args.platform} sign-in to the keychain`);
+          }
           const result: WorkerResult = {
             sessionId: args.sessionId,
             platform: args.platform,
