@@ -2,11 +2,14 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { createLogger } from "../../../core/logging.js";
 import type { AuthSessionState, Platform } from "../../../core/types/provider.js";
 import type { CuedDatabase } from "../../../db/database.js";
 import { parseSlackCaptureDiagnostic } from "../../slack/auth/capture-diagnostics.js";
 import type { AuthSessionSummary, IntegrationStateSummary } from "../state/types.js";
 import { type BrowserSetupProgress, parseBrowserSetupLine } from "./browser-setup.js";
+
+const authLogger = createLogger("auth");
 
 export interface ChromiumAuthResult {
   sessionId: string;
@@ -162,11 +165,12 @@ export function startChromiumAuthSession(
       recordBrowserSetup(setup);
       return;
     }
-    const event = parseSlackCaptureDiagnostic(line);
-    if (event && session.platform === "slack") {
-      process.stderr.write(
-        `${JSON.stringify({ event: "slack.auth.capture", sessionId: session.id, stage: event })}\n`,
-      );
+    // Written to the log file, not stderr: the app starts the daemon with its output discarded,
+    // and a sign-in that never completes leaves no other trace of why.
+    const capture = parseSlackCaptureDiagnostic(line);
+    if (capture && session.platform === "slack") {
+      const { event, ...detail } = capture;
+      authLogger.info("slack sign-in capture", { sessionId: session.id, stage: event, ...detail });
     }
   });
 
