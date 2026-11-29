@@ -28,11 +28,15 @@ function firstLine(error: unknown): string {
  * Tries each candidate browser in order and returns the first that launches. When none does,
  * Cued's own Chromium is installed (downloaded on first use) and tried last, unless
  * `installManaged` is null because the browser was set explicitly.
+ *
+ * With `preferManaged`, Cued's own Chromium is installed and tried first instead, and the
+ * candidates are the fallback if it cannot be downloaded or opened.
  */
 export async function launchFirstAvailableBrowser<T>(input: {
   candidates: AuthBrowser[];
   launch: (browser: AuthBrowser) => Promise<T>;
   installManaged: (() => Promise<AuthBrowser>) | null;
+  preferManaged?: boolean;
 }): Promise<{ result: T; browser: AuthBrowser; attempts: BrowserLaunchAttempt[] }> {
   const attempts: BrowserLaunchAttempt[] = [];
   const tried = new Set<string>();
@@ -48,6 +52,27 @@ export async function launchFirstAvailableBrowser<T>(input: {
     }
     return null;
   };
+
+  if (input.preferManaged && input.installManaged) {
+    let managed: AuthBrowser | null = null;
+    try {
+      managed = await input.installManaged();
+    } catch (error) {
+      attempts.push({ browser: DOWNLOAD_ATTEMPT, error: firstLine(error) });
+    }
+    const launchedManaged = managed ? await tryEach([managed]) : null;
+    if (launchedManaged) return launchedManaged;
+    const launchedInstalled = await tryEach(input.candidates);
+    if (launchedInstalled) return launchedInstalled;
+    throw new BrowserUnavailableError(
+      attempts,
+      managed
+        ? "No browser could be opened for the sign-in window."
+        : input.candidates.length > 0
+          ? "No installed browser could be opened, and Chromium could not be downloaded."
+          : "No supported browser was found, and Chromium could not be downloaded.",
+    );
+  }
 
   const launched = await tryEach(input.candidates);
   if (launched) return launched;

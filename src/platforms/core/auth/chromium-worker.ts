@@ -209,13 +209,25 @@ const reportBrowserSetup = createBrowserSetupReporter((progress) => {
   process.stderr.write(`${formatBrowserSetupLine(progress)}\n`);
 });
 
+/**
+ * Slack sign-in uses Cued's own Chromium first. Google Chrome (and other branded browsers)
+ * support device-bound sessions, and Slack binds some workspaces' sessions to the browser that
+ * made them: the session then only works inside that browser, so Cued cannot sync with it.
+ * Cued's Chromium does not create device-bound sessions, as was the case when it was bundled.
+ */
+function prefersManagedBrowser(platform: Platform): boolean {
+  return platform === "slack";
+}
+
 async function launchAuthContext(
   baseProfileDir: string,
+  platform: Platform,
 ): Promise<{ context: BrowserContext; browser: AuthBrowser; profileDir: string }> {
   const configured = Boolean(process.env.CUED_CHROMIUM_EXECUTABLE_PATH?.trim());
   reportBrowserSetup({ stage: "finding", receivedBytes: null, totalBytes: null, error: null });
   const { result, browser } = await launchFirstAvailableBrowser({
     candidates: listAuthBrowsers(),
+    preferManaged: !configured && prefersManagedBrowser(platform),
     installManaged: configured
       ? null
       : () =>
@@ -647,7 +659,7 @@ async function run(): Promise<void> {
   try {
     let profileDir: string;
     try {
-      ({ context, browser, profileDir } = await launchAuthContext(args.profileDir));
+      ({ context, browser, profileDir } = await launchAuthContext(args.profileDir, args.platform));
     } catch (error) {
       if (!(error instanceof BrowserUnavailableError)) throw error;
       const browserSetup = {
