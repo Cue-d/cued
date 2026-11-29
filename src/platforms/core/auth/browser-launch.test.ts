@@ -67,6 +67,59 @@ describe("launchFirstAvailableBrowser", () => {
     });
   });
 
+  describe("when Cued's own Chromium is preferred", () => {
+    it("opens Cued's Chromium before any installed browser", async () => {
+      const launch = vi.fn(async (candidate: AuthBrowser) => `context:${candidate.id}`);
+      const launched = await launchFirstAvailableBrowser({
+        candidates: [browser("google-chrome")],
+        launch,
+        installManaged: async () => browser("managed-chromium", "managed"),
+        preferManaged: true,
+      });
+      expect(launched.browser.id).toBe("managed-chromium");
+      expect(launch).toHaveBeenCalledOnce();
+    });
+
+    it("falls back to an installed browser when the download fails", async () => {
+      const launched = await launchFirstAvailableBrowser({
+        candidates: [browser("google-chrome")],
+        launch: async (candidate) => `context:${candidate.id}`,
+        installManaged: async () => {
+          throw new Error("offline\nstack");
+        },
+        preferManaged: true,
+      });
+      expect(launched.browser.id).toBe("google-chrome");
+      expect(launched.attempts).toEqual([{ browser: "Chromium download", error: "offline" }]);
+    });
+
+    it("falls back to an installed browser when Cued's Chromium will not open", async () => {
+      const launched = await launchFirstAvailableBrowser({
+        candidates: [browser("google-chrome")],
+        launch: async (candidate) => {
+          if (candidate.source === "managed") throw new Error("crashed");
+          return "ok";
+        },
+        installManaged: async () => browser("managed-chromium", "managed"),
+        preferManaged: true,
+      });
+      expect(launched.browser.id).toBe("google-chrome");
+    });
+
+    it("explains the failure when nothing can be opened", async () => {
+      await expect(
+        launchFirstAvailableBrowser({
+          candidates: [],
+          launch: async () => "ok",
+          installManaged: async () => {
+            throw new Error("offline");
+          },
+          preferManaged: true,
+        }),
+      ).rejects.toThrow(/No supported browser was found, and Chromium could not be downloaded/);
+    });
+  });
+
   it("does not download when a configured browser fails", async () => {
     await expect(
       launchFirstAvailableBrowser({
