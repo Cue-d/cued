@@ -121,6 +121,8 @@ function buildChromiumFailureResult(input: {
     auth_extraction_failed: `${input.args.platform} authentication data could not be extracted`,
     browser_runtime_failed: `${input.args.platform} browser auth runtime failed`,
     browser_unavailable: `No browser could be opened for the ${input.args.platform} sign-in window`,
+    slack_browser_bound:
+      "Slack keeps this workspace's sign-in tied to the browser, so Cued can't use it",
   };
   return {
     sessionId: input.args.sessionId,
@@ -571,6 +573,33 @@ function listOpenPages(context: BrowserContext): Page[] {
   return context.pages().filter((page) => !page.isClosed());
 }
 
+// Not `page.waitForTimeout`: that throws once the person closes the page, and the sign-in
+// would end as a crashed browser instead of a closed window.
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const SLACK_BROWSER_BOUND_NOTICE = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Cued can't connect this workspace</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px/1.5 -apple-system, system-ui, sans-serif; max-width: 34rem; margin: 15vh auto; padding: 0 24px; }
+  h1 { font-size: 22px; line-height: 1.3; margin: 0 0 12px; }
+  p { margin: 0 0 12px; }
+</style></head>
+<body>
+  <h1>Cued can't connect this Slack workspace</h1>
+  <p>Slack keeps this workspace's sign-in tied to this browser, so Cued can't use it to sync your messages. Signing in again won't change that.</p>
+  <p>If another workspace is open in this window, go back to its tab and Cued will save it. Otherwise you can close this window.</p>
+</body></html>`;
+
+/** Opens a tab explaining why a workspace can't be connected. Best effort. */
+async function showSlackBrowserBoundNotice(context: BrowserContext): Promise<void> {
+  const notice = await context.newPage().catch(() => null);
+  await notice?.setContent(SLACK_BROWSER_BOUND_NOTICE).catch(() => {});
+  await notice?.bringToFront().catch(() => {});
+}
+
 function getFakeResult(args: WorkerArgs): WorkerResult | null {
   const raw = process.env.CUED_FAKE_CHROMIUM_AUTH_RESULT;
   if (!raw) {
@@ -672,6 +701,20 @@ async function run(): Promise<void> {
     const deadline = Date.now() + getTimeoutMs();
     let lastObservedUrls: string[] = [];
     let lastExtractionError: string | null = null;
+    let browserBoundNoticeShown = false;
+    // A sign-in that ends without saving anything, after Slack refused a workspace for being
+    // tied to the browser, records that as the reason rather than a closed window or timeout.
+    const browserBoundFailure = (stage: string) => {
+      const teams = args.platform === "slack" ? verificationState.browserBoundTeams() : [];
+      return teams.length === 0
+        ? null
+        : buildChromiumFailureResult({
+            args,
+            errorCode: "slack_browser_bound",
+            stage,
+            pageSummary: { ...summarizeBrowser(browser), browserBoundTeams: teams },
+          });
+    };
     while (Date.now() < deadline) {
       lastExtractionError = null;
       const openPages = listOpenPages(context);
@@ -680,13 +723,14 @@ async function run(): Promise<void> {
       if (openPages.length === 0 || !page || page.isClosed()) {
         process.stdout.write(
           JSON.stringify(
-            buildChromiumFailureResult({
-              args,
-              state: "cancelled",
-              errorCode: "auth_window_closed",
-              stage: "browser_closed",
-              pageSummary: summarizeBrowser(browser),
-            }),
+            browserBoundFailure("browser_closed") ??
+              buildChromiumFailureResult({
+                args,
+                state: "cancelled",
+                errorCode: "auth_window_closed",
+                stage: "browser_closed",
+                pageSummary: summarizeBrowser(browser),
+              }),
           ),
         );
         return;
@@ -739,9 +783,23 @@ async function run(): Promise<void> {
         }
       }
 
-      await page.waitForTimeout(1000);
+      if (
+        !browserBoundNoticeShown &&
+        args.platform === "slack" &&
+        verificationState.browserBoundTeams().length > 0
+      ) {
+        browserBoundNoticeShown = true;
+        await showSlackBrowserBoundNotice(context);
+      }
+
+      await sleep(1000);
     }
 
+    const boundAtDeadline = browserBoundFailure("wait_for_auth");
+    if (boundAtDeadline) {
+      process.stdout.write(JSON.stringify(boundAtDeadline));
+      return;
+    }
     const pageSummary = {
       ...summarizeBrowser(browser),
       ...summarizeOpenPages(args.platform, listOpenPages(context)),

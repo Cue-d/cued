@@ -3,7 +3,8 @@ export type ChromiumAuthFailureCode =
   | "auth_timeout"
   | "auth_extraction_failed"
   | "browser_runtime_failed"
-  | "browser_unavailable";
+  | "browser_unavailable"
+  | "slack_browser_bound";
 
 export function classifyChromiumAuthWaitFailure(lastExtractionError: string | null): {
   errorCode: ChromiumAuthFailureCode;

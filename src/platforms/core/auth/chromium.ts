@@ -189,6 +189,12 @@ export function startChromiumAuthSession(
         }
       }
 
+      // The exit code only: the worker's own error text can quote page content.
+      authLogger.warn("sign-in browser process failed", {
+        sessionId: session.id,
+        platform: session.platform,
+        exitCode: code,
+      });
       resolve(buildChromiumProcessFailureResult(session, integration));
     });
   });
