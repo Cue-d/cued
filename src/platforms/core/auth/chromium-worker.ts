@@ -11,6 +11,7 @@ import {
 import { cuedAuthKeychainService } from "../../../core/identity.js";
 import { captureLinkedInSessionData } from "../../linkedin/auth/realtime-capture.js";
 import { buildLinkedInRealtimeAuthResult } from "../../linkedin/auth/session-store.js";
+import { SlackAppRedirectTracker } from "../../slack/auth/app-redirect.js";
 import { SlackCaptureConfirmation } from "../../slack/auth/capture-confirmation.js";
 import {
   createSlackCaptureReporter,
@@ -295,8 +296,20 @@ function isSlackWorkspaceUrl(url: string): boolean {
   );
 }
 
+const slackAppRedirects = new SlackAppRedirectTracker<Page>();
+
 async function continueSlackInBrowser(page: Page): Promise<void> {
   if (!page.url().includes("slack.com")) {
+    return;
+  }
+
+  // Signed in, but parked on Slack's open-the-app page (for instance after "Open in Slack app"
+  // was clicked): open the workspace in this browser so Cued can save it.
+  const workspaceUrl = slackAppRedirects.next(page, page.url());
+  if (workspaceUrl) {
+    await page
+      .goto(workspaceUrl, { waitUntil: "domcontentloaded", timeout: 15_000 })
+      .catch(() => {});
     return;
   }
 
