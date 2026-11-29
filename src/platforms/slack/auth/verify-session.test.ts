@@ -71,6 +71,35 @@ describe("Slack credential verification", () => {
   });
 });
 
+describe("Slack workspaces whose sign-in is tied to the browser", () => {
+  it("stops checking the workspace after one refusal and leaves other workspaces alone", async () => {
+    const report = vi.fn();
+    const state = new SlackVerificationState(() => 0, report);
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ ok: false, error: "invalid_auth" }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ ...success, team_id: "TOTHER" }));
+
+    expect(await verifySlackSession("xoxc-secret", "TTARGET", cookies, request, state)).toBeNull();
+    // One request, not one per cookie: every pair would be refused the same way.
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(state.ready("TTARGET")).toBe(false);
+    expect(state.browserBoundTeams()).toEqual(["TTARGET"]);
+
+    // Asking again sends nothing: repeated refused requests can get the browser signed out.
+    expect(await verifySlackSession("xoxc-secret", "TTARGET", cookies, request, state)).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+    state.markBrowserBound("TTARGET");
+    expect(report.mock.calls.filter(([event]) => event === "browser_bound")).toEqual([
+      ["browser_bound", { team: "TTARGET" }],
+    ]);
+
+    await expect(
+      verifySlackSession("xoxc-other", "TOTHER", cookies, request, state),
+    ).resolves.toMatchObject({ teamId: "TOTHER" });
+  });
+});
+
 describe("Slack auth-session request pacing", () => {
   it("does not retry rejected pairs until the credential pair or workspace changes", async () => {
     const state = new SlackVerificationState();

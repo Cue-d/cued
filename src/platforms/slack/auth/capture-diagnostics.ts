@@ -6,6 +6,7 @@ export const SLACK_CAPTURE_DIAGNOSTICS = [
   // Slack's answer to the credentials, asked from outside the browser.
   "provider_rejected",
   "provider_error",
+  "browser_bound",
   "session_cookie_returned",
   // The sync helper's answer, then a second check that the browser still agrees.
   "helper_accepted",

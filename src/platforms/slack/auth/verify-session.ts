@@ -23,6 +23,7 @@ interface TeamBackoff {
 export class SlackVerificationState {
   private readonly rejected = new Set<string>();
   private readonly backoff = new Map<string, TeamBackoff>();
+  private readonly browserBound = new Set<string>();
   constructor(
     private readonly clock: () => number = Date.now,
     private readonly report: SlackCaptureReport = () => {},
@@ -34,7 +35,22 @@ export class SlackVerificationState {
   }
 
   ready(teamId: string): boolean {
+    if (this.browserBound.has(teamId)) return false;
     return this.clock() >= (this.backoff.get(teamId)?.retryAt ?? 0);
+  }
+  /**
+   * Slack answers 403 when a workspace keeps its sign-in bound to the browser that made it
+   * (Chrome's device-bound sessions): the session cookie alone is refused outside that browser.
+   * That does not change during a sign-in, and repeated refused requests can make Slack sign
+   * the browser out, so the workspace is never checked again in this sign-in.
+   */
+  markBrowserBound(teamId: string): void {
+    if (this.browserBound.has(teamId)) return;
+    this.browserBound.add(teamId);
+    this.report("browser_bound", { team: teamId });
+  }
+  browserBoundTeams(): string[] {
+    return [...this.browserBound];
   }
   wasRejected(key: string): boolean {
     return this.rejected.has(key);
@@ -116,6 +132,10 @@ export async function verifySlackSession(
       );
     }
     state.observeResponse(response, expectedTeamId);
+    if (response.status === 403) {
+      state.markBrowserBound(expectedTeamId);
+      return null;
+    }
     if (!response.ok) {
       state.defer(expectedTeamId, `http_${response.status}`, response.headers.get("retry-after"));
       throw new SlackSessionVerificationError(
