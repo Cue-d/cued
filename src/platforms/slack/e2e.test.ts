@@ -113,6 +113,8 @@ describe("slack e2e", () => {
     thread_ts: slackTs(-160, 100),
   };
 
+  // CI builds the helper with a cold Go cache.
+  const helperBuildTimeoutMs = 60_000;
   beforeAll(() => {
     const outDir = mkdtempSync(join(tmpdir(), "cued-slack-helper-bin-"));
     tempDirs.push(outDir);
@@ -120,8 +122,9 @@ describe("slack e2e", () => {
     execFileSync("go", ["build", "-o", helperBinaryPath, "."], {
       cwd: join(process.cwd(), "native", "helpers", "slack-go"),
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: helperBuildTimeoutMs,
     });
-  });
+  }, helperBuildTimeoutMs + 5_000);
 
   afterAll(() => {
     while (tempDirs.length > 0) {
