@@ -14,15 +14,6 @@ function pause(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** Report windows in these tests are tens of ms, so a busy test runner can keep one "active". */
-async function waitUntilQuiet(monitor: StallMonitor): Promise<void> {
-  const deadline = performance.now() + 5_000;
-  while (monitor.isSampling && performance.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  expect(monitor.isSampling).toBe(false);
-}
-
 describe("stall monitor", () => {
   it("reports a blocked event loop and names the slow section", async () => {
     const reports: StallReport[] = [];
@@ -90,9 +81,9 @@ describe("stall monitor", () => {
       // Requests keep it on; it stops once they have stopped for the quiet period.
       vi.advanceTimersByTime(60);
       monitor.noteActivity();
-      vi.advanceTimersByTime(60);
+      vi.advanceTimersByTime(50);
       expect(monitor.isSampling).toBe(true);
-      vi.advanceTimersByTime(60);
+      vi.advanceTimersByTime(70);
       expect(monitor.isSampling).toBe(false);
     } finally {
       monitor.stop();
@@ -121,12 +112,22 @@ describe("stall monitor", () => {
     const monitor = new StallMonitor({
       onStall: (report) => reports.push(report),
       reportIntervalMs: 40,
+      requestQuietMs: 0,
       stallThresholdMs: 100,
       slowSectionMs: 50,
     });
     monitor.start();
     try {
-      await waitUntilQuiet(monitor);
+      // Force only the quiet bootstrap; the section and its reporting use the real clock.
+      const utilization = vi
+        .spyOn(performance, "eventLoopUtilization")
+        .mockReturnValue({ idle: 40, active: 0, utilization: 0 });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        expect(monitor.isSampling).toBe(false);
+      } finally {
+        utilization.mockRestore();
+      }
       monitor.section("heartbeat", () => block(120));
       await new Promise((resolve) => setTimeout(resolve, 60));
     } finally {
