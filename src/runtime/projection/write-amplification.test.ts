@@ -164,19 +164,21 @@ describe("projection write amplification", () => {
   const memberNames = ["Ava Example", "Ben Example", "Cal Example"];
 
   function seedGroup(t: ReturnType<typeof setup>, messages: number) {
-    members.forEach((member, index) => {
-      t.contact(member, memberNames[index]!);
+    t.db.orm().transaction(() => {
+      members.forEach((member, index) => {
+        t.contact(member, memberNames[index]!);
+      });
+      t.conversation("group-1", "Launch Crew", members);
+      for (let index = 0; index < messages; index += 1) {
+        t.message("group-1", `group-1-message-${index}`, members[index % 4] ?? null);
+      }
+      // A DM whose name comes from its participant: providers send no display name for it.
+      t.contact("dee@example.com", "dee@example.com");
+      t.conversation("dm-1", null, ["dee@example.com"], "dm");
+      for (let index = 0; index < 20; index += 1) {
+        t.message("dm-1", `dm-1-message-${index}`, index % 2 === 0 ? "dee@example.com" : null);
+      }
     });
-    t.conversation("group-1", "Launch Crew", members);
-    for (let index = 0; index < messages; index += 1) {
-      t.message("group-1", `group-1-message-${index}`, members[index % 4] ?? null);
-    }
-    // A DM whose name comes from its participant: providers send no display name for it.
-    t.contact("dee@example.com", "dee@example.com");
-    t.conversation("dm-1", null, ["dee@example.com"], "dm");
-    for (let index = 0; index < 20; index += 1) {
-      t.message("dm-1", `dm-1-message-${index}`, index % 2 === 0 ? "dee@example.com" : null);
-    }
     projectPendingRawEvents(t.db);
     t.drain();
   }
@@ -259,30 +261,38 @@ describe("projection write amplification", () => {
     expect(t.searchCount("Ben")).toBe(300);
   });
 
-  it("hands a large conversation's rename to the search drain, which updates every message", () => {
-    const t = setup();
-    seedGroup(t, 2_100);
+  // These two fixtures assert queue contents and indexed rows. Allow for thousands of
+  // encrypted writes on shared CI runners. The responsiveness suite measures latency.
+  const largeFixtureTimeoutMs = 15_000;
 
-    t.conversation("group-1", "Orbit Crew", members);
-    t.message("group-1", "group-1-new", members[0]!);
-    projectPendingRawEvents(t.db);
+  it(
+    "hands a large conversation's rename to the search drain, which updates every message",
+    () => {
+      const t = setup();
+      seedGroup(t, 2_100);
 
-    // Only the arriving message is rewritten inside the projection.
-    expect(t.queuedMessageIds()).toEqual(t.messageIdsFor(["group-1-new"]));
-    expect(t.queuedConversations()).toHaveLength(1);
+      t.conversation("group-1", "Orbit Crew", members);
+      t.message("group-1", "group-1-new", members[0]!);
+      projectPendingRawEvents(t.db);
 
-    t.drain();
-    expect(t.queuedConversations()).toEqual([]);
-    expect(
-      t.db
-        .orm()
-        .all<{ conversation_name: string; count: number }>(
-          sql`SELECT conversation_name, COUNT(*) AS count FROM messages WHERE platform_message_id LIKE 'group-1-%' GROUP BY 1`,
-        ),
-    ).toEqual([{ conversation_name: "Orbit Crew", count: 2_101 }]);
-    expect(t.searchCount("conversation_name:Orbit")).toBe(2_101);
-    expect(t.searchCount("conversation_name:Launch")).toBe(0);
-  });
+      // Only the arriving message is rewritten inside the projection.
+      expect(t.queuedMessageIds()).toEqual(t.messageIdsFor(["group-1-new"]));
+      expect(t.queuedConversations()).toHaveLength(1);
+
+      t.drain();
+      expect(t.queuedConversations()).toEqual([]);
+      expect(
+        t.db
+          .orm()
+          .all<{ conversation_name: string; count: number }>(
+            sql`SELECT conversation_name, COUNT(*) AS count FROM messages WHERE platform_message_id LIKE 'group-1-%' GROUP BY 1`,
+          ),
+      ).toEqual([{ conversation_name: "Orbit Crew", count: 2_101 }]);
+      expect(t.searchCount("conversation_name:Orbit")).toBe(2_101);
+      expect(t.searchCount("conversation_name:Launch")).toBe(0);
+    },
+    largeFixtureTimeoutMs,
+  );
 
   describe("one-to-one conversation names", () => {
     const conversationName = (t: ReturnType<typeof setup>, key: string) =>
@@ -300,16 +310,18 @@ describe("projection write amplification", () => {
 
     function seedDms(t: ReturnType<typeof setup>, messages: number) {
       seedGroup(t, 30);
-      t.contact("fay@example.com", "Fay Original");
-      t.conversation("dm-fay", null, ["fay@example.com"], "dm");
-      // A platform that names its one-to-one conversations, as an email thread is by its subject.
-      t.conversation("dm-named", "Quarterly Planning", ["fay@example.com"], "dm");
-      t.conversation("group-fay", "Fay Fans", ["fay@example.com", members[0]!]);
-      for (const key of ["dm-fay", "dm-named", "group-fay"]) {
-        for (let index = 0; index < messages; index += 1) {
-          t.message(key, `${key}-${index}`, index % 2 === 0 ? "fay@example.com" : null);
+      t.db.orm().transaction(() => {
+        t.contact("fay@example.com", "Fay Original");
+        t.conversation("dm-fay", null, ["fay@example.com"], "dm");
+        // A platform that names its one-to-one conversations, as an email thread is by its subject.
+        t.conversation("dm-named", "Quarterly Planning", ["fay@example.com"], "dm");
+        t.conversation("group-fay", "Fay Fans", ["fay@example.com", members[0]!]);
+        for (const key of ["dm-fay", "dm-named", "group-fay"]) {
+          for (let index = 0; index < messages; index += 1) {
+            t.message(key, `${key}-${index}`, index % 2 === 0 ? "fay@example.com" : null);
+          }
         }
-      }
+      });
       projectPendingRawEvents(t.db);
       t.drain();
     }
@@ -354,21 +366,25 @@ describe("projection write amplification", () => {
       expect(t.searchCount("participant_names:Renamed")).toBe(60);
     });
 
-    it("hands a large one-to-one conversation's rename to the search drain", () => {
-      const t = setup();
-      seedDms(t, 600);
+    it(
+      "hands a large one-to-one conversation's rename to the search drain",
+      () => {
+        const t = setup();
+        seedDms(t, 600);
 
-      t.contact("fay@example.com", "Fay Renamed");
-      projectPendingRawEvents(t.db);
-      expect(t.queuedConversations()).toHaveLength(3);
-      t.drain();
+        t.contact("fay@example.com", "Fay Renamed");
+        projectPendingRawEvents(t.db);
+        expect(t.queuedConversations()).toHaveLength(3);
+        t.drain();
 
-      expect(messageConversationNames(t, "dm-fay")).toEqual([
-        { conversation_name: "Fay Renamed", count: 600 },
-      ]);
-      expect(t.searchCount("conversation_name:Renamed")).toBe(600);
-      expect(t.searchCount("conversation_name:Original")).toBe(0);
-    });
+        expect(messageConversationNames(t, "dm-fay")).toEqual([
+          { conversation_name: "Fay Renamed", count: 600 },
+        ]);
+        expect(t.searchCount("conversation_name:Renamed")).toBe(600);
+        expect(t.searchCount("conversation_name:Original")).toBe(0);
+      },
+      largeFixtureTimeoutMs,
+    );
 
     it("marks existing names when the column is added", () => {
       const t = setup();
