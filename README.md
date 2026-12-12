@@ -77,6 +77,9 @@ projection and search work, account authentication, running or queued syncs, and
 or resume attempt (Unix milliseconds). Disabled accounts with retained messages are
 included as historical sources. `omittedAccounts` flags removed or malformed account
 records without listing their identifiers. A completed attempt does not guarantee full history.
+Each account’s `lastProjectionFailureAt` is the most recent recorded processing failure
+in Unix milliseconds, or null. The failure time can differ from the original message date.
+A later successful sync does not establish whether an earlier gap was repaired.
 Use `cued doctor` for permission and helper checks.
 
 The daemon runs up to two concurrent agent SQL queries in separate

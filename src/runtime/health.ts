@@ -12,6 +12,9 @@ export const HEALTH_QUERY = `
     FROM integration_states
   ), accounts AS (
     SELECT i.platform, i.account_key, i.enabled, i.auth_state, r.status, r.finished_at,
+      (SELECT f.failed_at FROM raw_event_projection_failures f
+       WHERE f.platform = i.platform AND f.account_key = i.account_key
+       ORDER BY f.failed_at DESC LIMIT 1) AS last_failure_at,
       (SELECT CASE WHEN a.status = 'queued' THEN 'queued' ELSE 'running' END FROM sync_runs a
        WHERE a.platform = i.platform AND a.account_key = i.account_key
          AND a.status IN ('ingesting','projecting','queued') AND a.run_type IN ('sync','sync_resume')
@@ -38,7 +41,8 @@ export const HEALTH_QUERY = `
       OR EXISTS(SELECT 1 FROM message_fts_index_queue WHERE status IN ('queued','indexing'))) AS searchPending,
     EXISTS(SELECT 1 FROM message_fts_index_queue WHERE status='failed') AS searchFailures,
     (SELECT json_group_array(json_object('platform',platform,'account',account_key,
-      'enabled',enabled,'auth',auth_state,'activity',activity,'lastRun',status,'finishedAt',finished_at))
+      'enabled',enabled,'auth',auth_state,'activity',activity,'lastRun',status,'finishedAt',finished_at,
+      'lastProjectionFailureAt',last_failure_at))
       FROM accounts) AS accounts
 `;
 
@@ -55,6 +59,7 @@ export function decodeHealth(result: unknown) {
     activity: "running" | "queued" | null;
     lastRun: string | null;
     finishedAt: number | null;
+    lastProjectionFailureAt: number | null;
   }[] = JSON.parse(row.accounts);
   return {
     omittedAccounts: Boolean(row.omittedAccounts),
