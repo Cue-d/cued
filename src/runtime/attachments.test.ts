@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { lookup } from "node:dns/promises";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -11,6 +12,30 @@ import {
   resolveRemoteAttachmentFetchPolicy,
   searchAttachments,
 } from "./attachments.js";
+import { resolveMacOSNativeBinary } from "./native-binary.js";
+
+// Synthetic PDF using only ASCII so string lengths are byte offsets.
+function pdfFixture(text: string) {
+  const stream = text ? `BT /F1 12 Tf 20 100 Td (${text}) Tj ET` : "0 0 100 100 re f";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return `${String(offset).padStart(10, "0")} 00000 n \n`;
+  });
+  const count = objects.length + 1;
+  return (
+    pdf +
+    `xref\n0 ${count}\n0000000000 65535 f \n${offsets.join("")}trailer\n<< /Root 1 0 R /Size ${count} >>\nstartxref\n${pdf.length}\n%%EOF\n`
+  );
+}
 
 vi.mock("node:dns/promises", () => ({
   lookup: vi.fn(),
@@ -101,7 +126,7 @@ describe("attachment service", () => {
     ]);
   });
 
-  it("fetches a local attachment into cache, extracts text, and makes it searchable", async () => {
+  function seedLocalAttachment(filename: string, mimeType: string, data: string) {
     const db = createDb();
     const homeDir = mkdtempSync(join(tmpdir(), "cued-attachments-src-"));
     tempDirs.push(homeDir);
@@ -109,8 +134,8 @@ describe("attachment service", () => {
 
     const attachmentDir = join(homeDir, "Library", "Messages", "Attachments");
     mkdirSync(attachmentDir, { recursive: true });
-    const sourcePath = join(attachmentDir, "note.txt");
-    writeFileSync(sourcePath, "attachment alpha beta gamma\n");
+    const sourcePath = join(attachmentDir, filename);
+    writeFileSync(sourcePath, data);
 
     const timestamp = Date.now();
     const sql = sqlite(db);
@@ -144,20 +169,27 @@ describe("attachment service", () => {
           id, message_id, platform, account_key, source_attachment_key, kind, mime_type, filename,
           title, local_path, remote_url, size_bytes, text_content, access_kind, access_ref_json,
           preview_ref_json, availability_status, provider_metadata_json, metadata_json, created_at, updated_at
-        ) VALUES (?, ?, 'imessage', 'local', ?, 'file', 'text/plain', 'note.txt', 'Note', ?, NULL, ?, NULL, 'local_path', ?, NULL, 'available', '{}', '{}', ?, ?)
+        ) VALUES (?, ?, 'imessage', 'local', ?, 'file', ?, ?, 'Note', ?, NULL, ?, NULL, 'local_path', ?, NULL, 'available', '{}', '{}', ?, ?)
       `,
       )
       .run(
         "attachment-1",
         "message-1",
         "source-attachment-1",
+        mimeType,
+        filename,
         sourcePath,
-        28,
+        Buffer.byteLength(data),
         JSON.stringify({ path: sourcePath }),
         timestamp,
         timestamp,
       );
 
+    return db;
+  }
+
+  it("fetches a local attachment into cache, extracts text, and makes it searchable", async () => {
+    const db = seedLocalAttachment("note.txt", "text/plain", "attachment alpha beta gamma\n");
     const listed = listAttachments(db, { messageId: "message-1" });
     expect(listed).toHaveLength(1);
     expect(listed[0]?.attachment.access_kind).toBe("local_path");
@@ -191,6 +223,61 @@ describe("attachment service", () => {
     ]);
 
     db.close();
+  });
+
+  const helper = process.platform === "darwin" ? resolveMacOSNativeBinary(undefined) : null;
+  describe.runIf(helper)("native PDF extraction", () => {
+    it("searches text from a newly cached PDF and honors character limits", async () => {
+      const db = seedLocalAttachment("file.pdf", "application/pdf", pdfFixture("Pinewood violet"));
+      try {
+        const result = await fetchAttachment(db, { attachmentId: "attachment-1" });
+        expect(result.content).toMatchObject({ status: "ready", hasText: true });
+        expect(db.getAttachmentContent("attachment-1")?.extractor).toBe("pdfkit");
+        expect(searchAttachments(db, { query: "violet" })).toMatchObject([
+          { attachmentId: "attachment-1", messageId: "message-1" },
+        ]);
+        const partial = execFileSync(helper!, ["attachments", "pdf-text", result.localPath!, "4"], {
+          encoding: "utf8",
+        });
+        expect(JSON.parse(partial)).toEqual({ text: "Pine", truncated: true });
+      } finally {
+        db.close();
+      }
+    });
+
+    it("retries a cached Spotlight miss on demand, respecting --no-extract", async () => {
+      const db = seedLocalAttachment("file.pdf", "application/pdf", pdfFixture("Pinewood saffron"));
+      try {
+        const input = { attachmentId: "attachment-1", extractText: false };
+        expect((await fetchAttachment(db, input)).content).toBeNull();
+        db.upsertAttachmentContent({ attachmentId: input.attachmentId, status: "unsupported" });
+        expect((await fetchAttachment(db, input)).content?.status).toBe("unsupported");
+        const fetched = await fetchAttachment(db, { attachmentId: input.attachmentId });
+        expect(fetched).toMatchObject({
+          cacheHit: true,
+          content: { status: "ready", hasText: true },
+        });
+        expect(searchAttachments(db, { query: "saffron" })).toHaveLength(1);
+      } finally {
+        db.close();
+      }
+    });
+
+    it("keeps a graphics-only PDF cached without indexing raw PDF syntax", async () => {
+      const db = seedLocalAttachment("file.pdf", "application/pdf", pdfFixture(""));
+      try {
+        const input = { attachmentId: "attachment-1" };
+        const result = await fetchAttachment(db, input);
+        expect(result.cache?.status).toBe("ready");
+        expect(result.content).toMatchObject({ status: "unsupported", hasText: false });
+        expect(searchAttachments(db, { query: "Helvetica" })).toEqual([]);
+        const write = vi.spyOn(db, "upsertAttachmentContent");
+        expect((await fetchAttachment(db, input)).cacheHit).toBe(true);
+        expect(write).not.toHaveBeenCalled();
+      } finally {
+        db.close();
+      }
+    });
   });
 
   it("extracts text using provider-fetched MIME metadata", async () => {

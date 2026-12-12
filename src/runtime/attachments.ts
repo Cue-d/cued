@@ -30,6 +30,7 @@ import {
 import { safeParseJsonRecord } from "../db/codecs.js";
 import type { AttachmentCacheRow, CuedDatabase, MessageAttachmentRow } from "../db/database.js";
 import { loadIntegrationSecret } from "../platforms/core/secrets/keychain.js";
+import { resolveMacOSNativeBinary } from "./native-binary.js";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_ATTACHMENT_CACHE_LIMIT_BYTES = 10 * 1024 * 1024 * 1024;
@@ -924,6 +925,39 @@ async function acquireAttachmentPayload(
   throw new Error(`Attachment does not have a fetchable source: ${attachment.id}`);
 }
 
+async function readPDFText(localPath: string) {
+  const helper = resolveMacOSNativeBinary(undefined);
+  const timeout = 15_000;
+  if (!helper) {
+    // Source checkouts may not have compiled the macOS helper yet.
+    const { stdout } = await execFileAsync(
+      "/usr/bin/mdls",
+      ["-raw", "-name", "kMDItemTextContent", localPath],
+      { timeout },
+    );
+    const text = stdout.trim();
+    return { extractor: "mdls", text: text === "(null)" ? "" : text, truncated: false };
+  }
+  const { stdout } = await execFileAsync(
+    helper,
+    ["attachments", "pdf-text", localPath, String(DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS)],
+    {
+      timeout,
+      // JSON escaping can take six bytes per UTF-16 unit.
+      maxBuffer: 6 * DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS + 1024,
+    },
+  );
+  const result = safeParseJsonRecord(stdout, "native PDF response");
+  if (typeof result?.text !== "string" || typeof result.truncated !== "boolean") {
+    throw new Error("Invalid PDF helper response");
+  }
+  return {
+    extractor: "pdfkit",
+    text: result.text,
+    truncated: result.truncated,
+  };
+}
+
 async function extractTextContent(
   localPath: string,
   attachment: MessageAttachmentRow,
@@ -945,6 +979,29 @@ async function extractTextContent(
       lastError: `Attachment text extraction skipped because file is too large (${sourceSize} bytes > ${DEFAULT_ATTACHMENT_TEXT_EXTRACT_MAX_BYTES} bytes)`,
     };
   }
+  if (isPdf(mimeType, filename) && process.platform === "darwin") {
+    try {
+      const { extractor, text, truncated } = await readPDFText(localPath);
+      const content = text.slice(0, DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS).trim();
+      return {
+        extractor,
+        status: content ? "ready" : "unsupported",
+        text: content || null,
+        lastError:
+          truncated || text.length > DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS
+            ? "PDF text extraction reached its character or page limit"
+            : null,
+      };
+    } catch {
+      // Preserve the cached bytes even if the parser fails or exceeds its time budget.
+      return {
+        extractor: null,
+        status: "failed",
+        text: null,
+        lastError: "PDF text extraction failed",
+      };
+    }
+  }
   if (normalizeTextExtractorMimeType(mimeType, filename)) {
     const rawContent = readFileSync(localPath, "utf8");
     const content = rawContent.slice(0, DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS);
@@ -957,42 +1014,6 @@ async function extractTextContent(
           ? `Attachment text was truncated to ${DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS} characters`
           : null,
     };
-  }
-
-  if (isPdf(mimeType, filename) && process.platform === "darwin") {
-    try {
-      const { stdout } = await execFileAsync("mdls", [
-        "-raw",
-        "-name",
-        "kMDItemTextContent",
-        localPath,
-      ]);
-      const normalized = stdout.trim();
-      if (!normalized || normalized === "(null)") {
-        return {
-          extractor: null,
-          status: "unsupported",
-          text: null,
-          lastError: null,
-        };
-      }
-      return {
-        extractor: "mdls",
-        status: "ready",
-        text: normalized.slice(0, DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS),
-        lastError:
-          normalized.length > DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS
-            ? `Attachment text was truncated to ${DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS} characters`
-            : null,
-      };
-    } catch {
-      return {
-        extractor: null,
-        status: "unsupported",
-        text: null,
-        lastError: null,
-      };
-    }
   }
 
   return {
@@ -1066,7 +1087,16 @@ export async function fetchAttachment(
   const existing = db.getAttachmentCacheEntry(attachment.id, variant);
   if (existing?.status === "ready" && existing.cache_path && existsSync(existing.cache_path)) {
     db.touchAttachmentCacheEntry(attachment.id, variant, now());
-    if (input.extractText !== false && !db.getAttachmentContent(attachment.id)) {
+    const content = input.extractText !== false ? db.getAttachmentContent(attachment.id) : null;
+    // Retry old Spotlight misses on demand. Don't reparse known textless PDFs.
+    const retryPDF =
+      process.platform === "darwin" &&
+      isPdf(existing.mime_type ?? attachment.mime_type, attachment.filename) &&
+      (content?.status === "failed" ||
+        (content?.status === "unsupported" &&
+          content.extractor !== "pdfkit" &&
+          resolveMacOSNativeBinary(undefined) !== null));
+    if (input.extractText !== false && (!content || retryPDF)) {
       const extracted = await extractTextContent(existing.cache_path, attachment, {
         mimeType: existing.mime_type ?? attachment.mime_type,
         filename: attachment.filename,
