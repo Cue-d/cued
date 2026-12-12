@@ -32,7 +32,7 @@ import {
   projectionState,
   timelineEvents,
 } from "../../db/schema.js";
-import { isSqliteStorageError } from "../../db/sqlite.js";
+import { isSqliteStorageError } from "../../db/sqlite-errors.js";
 import { normalizeStoredRawEventForProjection } from "./events.js";
 import { canonicalizeWhatsAppPayload, projectWhatsAppIdentityAlias } from "./identity-alias.js";
 import {

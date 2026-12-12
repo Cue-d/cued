@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import process from "node:process";
 import { createLogger } from "../../core/logging.js";
 import type { CuedDatabase } from "../../db/database.js";
+import { isSqliteBusyError } from "../../db/sqlite-errors.js";
 import { durationBucket, errorTelemetryProperties } from "../../telemetry/context.js";
 import type { DaemonTelemetryQueue } from "../../telemetry/queue.js";
 import {
@@ -21,7 +22,6 @@ import {
   DAEMON_STATUS_BUSY_TIMEOUT_MS,
   FTS_PROJECTION_THROTTLE_BACKLOG_EVENTS,
   FTS_PROJECTION_THROTTLE_DELAY_MS,
-  isSqliteBusyError,
   now,
   PROJECTION_RETRY_DELAY_MS,
   PROJECTION_RUN_LEASE_MS,

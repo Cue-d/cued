@@ -139,11 +139,6 @@ function getAutoSyncSchedulerTickMs(): number {
     : DEFAULT_AUTOSYNC_SCHEDULER_TICK_MS;
 }
 
-function isSqliteBusyError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /sqlite_(busy|locked)|database is locked|database is busy/i.test(message);
-}
-
 function getIngestConcurrency(): number {
   const configured = Number(process.env.CUED_INGEST_CONCURRENCY ?? DEFAULT_INGEST_CONCURRENCY);
   return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_INGEST_CONCURRENCY;
@@ -305,6 +300,5 @@ export {
   getSlackRealtimeEnabled,
   getSyncContinueDelayMsForPlatform,
   getWhatsAppResyncPageBudget,
-  isSqliteBusyError,
   now,
 };

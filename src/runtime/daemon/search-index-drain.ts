@@ -1,6 +1,7 @@
 import { createLogger } from "../../core/logging.js";
 import type { CuedDatabase } from "../../db/database.js";
 import type { DbWorker } from "../../db/db-worker.js";
+import { isSqliteBusyError } from "../../db/sqlite-errors.js";
 import type { DaemonBootstrapSnapshot } from "../status.js";
 import {
   DAEMON_STATUS_BUSY_TIMEOUT_MS,
@@ -9,7 +10,6 @@ import {
   FTS_INDEXING_STALE_AFTER_MS,
   FTS_PROJECTION_THROTTLE_BACKLOG_EVENTS,
   FTS_PROJECTION_THROTTLE_DELAY_MS,
-  isSqliteBusyError,
   now,
   QUEUE_DRAIN_RETRY_DELAY_MS,
 } from "./settings.js";

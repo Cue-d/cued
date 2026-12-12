@@ -1,11 +1,7 @@
 import type { CuedDatabase } from "../../db/database.js";
+import { isSqliteBusyError } from "../../db/sqlite-errors.js";
 
 export const SQLITE_BUSY_SKIPPED = Symbol("sqlite-busy-skipped");
-
-function isSqliteBusyError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /sqlite_(busy|locked)|database is locked|database is busy/i.test(message);
-}
 
 /**
  * Runs database work for a job on the daemon thread without waiting for the write lock.

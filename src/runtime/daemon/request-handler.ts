@@ -9,6 +9,7 @@ import { safeParseJsonRecord } from "../../db/codecs.js";
 import type { openCuedDatabase } from "../../db/database.js";
 import type { DbWorker } from "../../db/db-worker.js";
 import type { SqlReader } from "../../db/sql-reader.js";
+import { isSqliteBusyError } from "../../db/sqlite-errors.js";
 import { reconcileAbandonedAuthSessions } from "../../platforms/core/state/status.js";
 import type { DiscordRealtimeSupervisor } from "../../platforms/discord/realtime/session.js";
 import { GmailClient } from "../../platforms/gmail/api/client.js";
@@ -40,7 +41,6 @@ import {
   getProjectionBatchSize,
   getRealtimeProjectionBatchSize,
   getRealtimeProjectionEnabled,
-  isSqliteBusyError,
   now,
   WHATSAPP_ATTACHMENT_SESSION_WAIT_MS,
 } from "./settings.js";

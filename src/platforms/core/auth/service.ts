@@ -3,7 +3,7 @@ import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import { createLogger } from "../../../core/logging.js";
 import type { CuedDatabase } from "../../../db/database.js";
-import { isSqliteBusyError } from "../../../db/sqlite.js";
+import { isSqliteBusyError } from "../../../db/sqlite-errors.js";
 import {
   errorTelemetryProperties,
   safeTelemetryValue,
