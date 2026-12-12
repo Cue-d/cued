@@ -156,7 +156,6 @@ export async function buildDiscordSyncBundle(
     backfillPageLimit,
   );
   let attemptedHydrationChannelCount = 0;
-  let completedHydrationChannelCount = 0;
   let hydrationBreakChannelId: string | null = null;
   let hydrationErrorMessage: string | null = null;
   let hydrationRetryAfterMs: number | null = null;
@@ -198,7 +197,6 @@ export async function buildDiscordSyncBundle(
     );
   }
 
-  const nextChannelCursor = buildDiscordChannelCursor(privateChannels);
   for (const target of hydrationChannels) {
     const channel = target.channel;
     attemptedHydrationChannelCount += 1;
@@ -208,15 +206,6 @@ export async function buildDiscordSyncBundle(
         : await client.listChannelMessages(channel.id, {
             limit: syncMessagesPerChannelLimit,
           });
-      completedHydrationChannelCount += 1;
-      hydratedChannels.push({
-        channelId: channel.id,
-        messages,
-        previousLatestMessageId: target.previousLatestMessageId,
-      });
-      if (messages.length === 0) {
-        continue;
-      }
       for (const message of [...messages].reverse()) {
         pushContact(message.author, message.member?.nick ?? null);
         rawEvents.push(
@@ -229,6 +218,11 @@ export async function buildDiscordSyncBundle(
           }),
         );
       }
+      hydratedChannels.push({
+        channelId: channel.id,
+        messages,
+        previousLatestMessageId: target.previousLatestMessageId,
+      });
     } catch (error) {
       if (isDiscordAuthInvalidationError(error)) {
         throw error;
@@ -330,7 +324,6 @@ export async function buildDiscordSyncBundle(
     sourceCursor,
     hydratedChannels,
     backfilledChannels,
-    nextChannelCursor,
     syncMessagesPerChannelLimit,
     hydrationError: hydrationErrorMessage,
     hydrationBreakChannelId,
@@ -358,7 +351,7 @@ export async function buildDiscordSyncBundle(
       userId: currentUser.id,
       discoveredAt: observedAt,
       lastSyncAt: observedAt,
-      channels: nextChannelCursor,
+      channels: buildDiscordChannelCursor(privateDmChannels, sourceCursor, hydratedIds),
     } satisfies DiscordSyncCursor,
     syncMode: "incremental",
     hasMore,
@@ -386,7 +379,7 @@ export async function buildDiscordSyncBundle(
       discordHydration: buildDiscordHydrationDiagnostics({
         selectedChannelCount: hydrationChannels.length,
         attemptedChannelCount: attemptedHydrationChannelCount,
-        completedChannelCount: completedHydrationChannelCount,
+        completedChannelCount: hydratedChannels.length,
         messageLimitPerChannel: syncMessagesPerChannelLimit,
         breakChannelId: hydrationBreakChannelId,
         error: hydrationErrorMessage,
@@ -417,7 +410,6 @@ function buildDiscordSyncProofs(input: {
   sourceCursor: DiscordSyncCursor;
   hydratedChannels: DiscordHydratedChannel[];
   backfilledChannels: DiscordBackfilledChannel[];
-  nextChannelCursor: DiscordSyncCursor["channels"];
   syncMessagesPerChannelLimit: number;
   hydrationError: string | null;
   hydrationBreakChannelId: string | null;
@@ -449,7 +441,7 @@ function buildDiscordSyncProofs(input: {
   );
 
   for (const channel of input.channels) {
-    const latestMessageId = input.nextChannelCursor[channel.id]?.latestMessageId ?? null;
+    const latestMessageId = channel.last_message_id ?? null;
     const displayName = buildDiscordConversationDisplayName(channel, input.currentUser);
     const scope = {
       kind: "conversation" as const,
@@ -908,15 +900,18 @@ function getStringRecordValue(record: Record<string, unknown> | null, key: strin
 
 function buildDiscordChannelCursor(
   channels: Awaited<ReturnType<DiscordApiClient["listPrivateChannels"]>>,
+  previous: DiscordSyncCursor,
+  hydratedIds: ReadonlySet<string>,
 ): DiscordSyncCursor["channels"] {
   return Object.fromEntries(
-    channels.filter(isDiscordDmChannel).map((channel) => [
-      channel.id,
-      {
-        latestMessageId:
-          typeof channel.last_message_id === "string" ? channel.last_message_id : null,
-      },
-    ]),
+    channels.map((channel) => {
+      // Discovery can advance even if a fetch failed or an earlier failure stopped the loop.
+      // Keep the previous boundary so newer activity cannot skip the missed messages on retry.
+      const latestMessageId = hydratedIds.has(channel.id)
+        ? channel.last_message_id
+        : previous.channels[channel.id]?.latestMessageId;
+      return [channel.id, { latestMessageId: latestMessageId ?? null }];
+    }),
   );
 }
 
@@ -937,17 +932,15 @@ async function listDiscordMessagesSince(
       break;
     }
 
+    const oldestPageMessageId = page.at(-1)!.id;
+    if (before && !isDiscordMessageIdBefore(oldestPageMessageId, before)) {
+      throw new Error(`Discord incremental cursor did not advance before '${before}'`);
+    }
     const newerMessages = page.filter((message) => isSnowflakeGreater(message.id, latestMessageId));
     collected.push(...newerMessages);
 
-    const oldestPageMessageId = page.at(-1)?.id ?? null;
     const reachedCursor = newerMessages.length !== page.length;
-    if (reachedCursor || page.length < DISCORD_INCREMENTAL_PAGE_LIMIT || !oldestPageMessageId) {
-      break;
-    }
-    if (before && !isDiscordMessageIdBefore(oldestPageMessageId, before)) {
-      break;
-    }
+    if (reachedCursor || page.length < DISCORD_INCREMENTAL_PAGE_LIMIT) break;
 
     before = oldestPageMessageId;
   }

@@ -91,3 +91,70 @@ describe("Discord initial coverage", () => {
     });
   }
 });
+
+it("keeps failed and unattempted DMs pending when newer messages arrive before retry", async () => {
+  const heads = { read: "400", failed: "300", deferred: "200" };
+  const requests: string[] = [];
+  const client = {
+    async getCurrentUser() {
+      return { id: "self", username: "self" };
+    },
+    async listPrivateChannels() {
+      return Object.entries(heads).map(([id, last_message_id]) => ({
+        id,
+        type: 1,
+        recipients: [],
+        last_message_id,
+      }));
+    },
+    async listChannelMessages(channel: keyof typeof heads) {
+      requests.push(channel);
+      if (channel === "failed" && heads.failed === "300") throw new Error("rate limited");
+      const id = heads[channel];
+      return [id, String(Number(id) - 1), "100"].map((id) => ({
+        id,
+        channel_id: channel,
+        author: { id: "sender", username: "sender" },
+        content: "fixture",
+        timestamp: "2026-04-18T12:00:00.000Z",
+      }));
+    },
+  } as unknown as DiscordApiClient;
+  const proofs = new Map<string, unknown>();
+  const channels = Object.fromEntries(
+    Object.keys(heads).map((id) => {
+      proofs.set(id + ":messages", { scopeKey: id, proofKind: "messages", status: "complete" });
+      return [id, { latestMessageId: "100" }];
+    }),
+  );
+  let sourceCursor: unknown = { channels };
+  async function sync() {
+    const bundle = await buildDiscordSyncBundle(
+      { accountKey: "default" },
+      {
+        client,
+        sourceCursor,
+        syncProofs: [...proofs.values()],
+        backfillPageLimit: 0,
+      },
+    );
+    sourceCursor = bundle.sourceCursor;
+    for (const proof of bundle.proofs ?? []) {
+      proofs.set(proof.scope.key + ":" + proof.proofKind, { ...proof, scopeKey: proof.scope.key });
+    }
+    return bundle;
+  }
+
+  await sync();
+  expect(requests).toEqual(["read", "failed"]);
+  expect(proofs.get("failed:discovery")).toMatchObject({ coverage: { latestMessageId: "300" } });
+  expect(proofs.get("deferred:discovery")).toMatchObject({ coverage: { latestMessageId: "200" } });
+  heads.failed = "301";
+  heads.deferred = "201";
+  const retry = await sync();
+  expect(
+    retry.rawEvents.filter((e) => e.entityKind === "message").map((e) => e.externalEntityId),
+  ).toEqual(["300", "301", "200", "201"]);
+  await sync();
+  expect(requests).toEqual(["read", "failed", "failed", "deferred"]);
+});
