@@ -32,6 +32,7 @@ import {
   projectionState,
   timelineEvents,
 } from "../../db/schema.js";
+import { isSqliteStorageError } from "../../db/sqlite.js";
 import { normalizeStoredRawEventForProjection } from "./events.js";
 import { canonicalizeWhatsAppPayload, projectWhatsAppIdentityAlias } from "./identity-alias.js";
 import {
@@ -2504,6 +2505,8 @@ function projectEventBatch(
             eventOverlay.commit();
             mergeProjectionChangeSet(changes, eventChanges);
           } catch (error) {
+            // Leave the watermark unchanged so the existing batch retry can recover the write.
+            if (isSqliteStorageError(error)) throw error;
             tx.run(sql.raw(`ROLLBACK TO projection_event_${shapedEvent.rawEvent.rowid}`));
             tx.run(sql.raw(`RELEASE projection_event_${shapedEvent.rawEvent.rowid}`));
             forgetLoadedEntries(storedCache);
