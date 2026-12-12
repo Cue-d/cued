@@ -2288,6 +2288,16 @@ export class CuedDatabase {
       params.push(input.accountKey);
     }
 
+    // When every attachment fits on the page, scanning messages in date order
+    // would walk the entire history, even for an empty list. SQLite's CROSS JOIN
+    // keeps attachments first. For smaller pages let the planner stop early.
+    const listAll =
+      clauses.length === 0 &&
+      (!input.limit ||
+        input.limit < 0 ||
+        !this.sqlite
+          .prepare("SELECT 1 FROM message_attachments LIMIT 1 OFFSET ?")
+          .get(input.limit));
     const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limitClause = input.limit ? "LIMIT ?" : "";
     if (input.limit) {
@@ -2326,7 +2336,7 @@ export class CuedDatabase {
           m.sender_name,
           m.conversation_name
         FROM message_attachments ma
-        JOIN messages m ON m.id = ma.message_id
+        ${listAll ? "CROSS JOIN" : "JOIN"} messages m ON m.id = ma.message_id
         ${whereClause}
         ORDER BY m.sent_at DESC, ma.created_at DESC, ma.id ASC
         ${limitClause}

@@ -296,6 +296,34 @@ describe("CuedDatabase", () => {
     db.close();
   });
 
+  it("lists sparse attachments in message order with and without a page limit", () => {
+    const db = createDb();
+    const raw = sqlite(db);
+    raw.exec(`
+      INSERT INTO conversations
+        (id, platform, account_key, source_conversation_key, type, created_at, updated_at)
+      VALUES ('a', 'imessage', 'local', 'a', 'dm', 1, 1);
+      INSERT INTO messages
+        (id, platform, account_key, platform_message_id, conversation_id, sent_at, created_at, updated_at)
+      VALUES ('a1', 'imessage', 'local', '1', 'a', 10, 1, 1),
+             ('a2', 'imessage', 'local', '2', 'a', 20, 1, 1);
+      ANALYZE messages;
+    `);
+    expect(db.listMessageAttachments()).toEqual([]);
+    expect(db.listMessageAttachments({ limit: 50 })).toEqual([]);
+    raw.exec(`
+      INSERT INTO message_attachments
+        (id, message_id, platform, account_key, source_attachment_key, created_at, updated_at)
+      SELECT id, id, platform, account_key, id, 1, 1 FROM messages;
+    `);
+    const all = db.listMessageAttachments();
+    expect(all.map((row) => row.id)).toEqual(["a2", "a1"]);
+    expect(db.listMessageAttachments({ limit: 50 })).toEqual(all);
+    expect(db.listMessageAttachments({ limit: 1 })).toEqual(all.slice(0, 1));
+    expect(db.listMessageAttachments({ messageId: "a1" })).toEqual(all.slice(1));
+    db.close();
+  });
+
   it("retains the platform lookup on older schemas without a matching unique constraint", () => {
     const db = createDb();
     const raw = sqlite(db);
