@@ -94,7 +94,7 @@ function database<Args extends unknown[], Result>(
 }
 
 export const DB_WORKER_JOBS = {
-  /** Arbitrary read-only SQL from `cued sql`; an agent's query can run for seconds. */
+  /** Internal read-only queries. Agent-supplied SQL runs in a disposable process. */
   sql: handle("read", (sqlite, query: string) =>
     executeReadOnlySql(sqlite, query).map(withJsonSafeBlobs),
   ),

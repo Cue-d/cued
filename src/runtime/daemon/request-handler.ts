@@ -8,6 +8,7 @@ import type { AdapterPlatform, Platform } from "../../core/types/provider.js";
 import { safeParseJsonRecord } from "../../db/codecs.js";
 import type { openCuedDatabase } from "../../db/database.js";
 import type { DbWorker } from "../../db/db-worker.js";
+import type { SqlReader } from "../../db/sql-reader.js";
 import { reconcileAbandonedAuthSessions } from "../../platforms/core/state/status.js";
 import type { DiscordRealtimeSupervisor } from "../../platforms/discord/realtime/session.js";
 import { GmailClient } from "../../platforms/gmail/api/client.js";
@@ -18,6 +19,7 @@ import type { WhatsAppRealtimeSupervisor } from "../../platforms/whatsapp/realti
 import type { DaemonTelemetryQueue } from "../../telemetry/queue.js";
 import { fetchAttachment, listAttachments, searchAttachments } from "../attachments.js";
 import { buildPermissionStatus } from "../doctor.js";
+import { decodeHealth, HEALTH_QUERY } from "../health.js";
 import type { DaemonRequest, DaemonResponse } from "../ipc.js";
 import { buildOnboardingSnapshot, transitionOnboarding } from "../onboarding.js";
 import { RunQueueService } from "../run-queue.js";
@@ -111,6 +113,7 @@ type DaemonRequestContext = {
     accountKey: string,
     queuedBefore: number,
   ) => void;
+  sqlReader: SqlReader;
   dbWorker: DbWorker;
   readModel: DaemonReadModel;
   realtimeStatuses: () => RealtimeSessionStatuses;
@@ -126,6 +129,8 @@ type DaemonRequestContext = {
 function handleSocket(socket: Socket, context: DaemonRequestContext): void {
   let buffer = "";
 
+  const client = new AbortController();
+  socket.once("close", () => client.abort());
   socket.on("error", handleSocketError);
 
   socket.on("data", (chunk) => {
@@ -164,7 +169,9 @@ function handleSocket(socket: Socket, context: DaemonRequestContext): void {
         // Only the synchronous part of a handler can stall the loop; that is what gets timed.
         const dispatched = request;
         void context.stallMonitor
-          .section(`request:${dispatched.command}`, () => dispatchRequest(context, dispatched))
+          .section(`request:${dispatched.command}`, () =>
+            dispatchRequest(context, dispatched, client.signal),
+          )
           .then((response) => writeResponse(socket, response))
           .catch((error) => {
             writeResponse(socket, {
@@ -208,6 +215,7 @@ function stopActiveAuthSessionsForIntegration(
 async function dispatchRequest(
   context: DaemonRequestContext,
   request: DaemonRequest,
+  signal: AbortSignal,
 ): Promise<DaemonResponse> {
   const {
     db,
@@ -436,12 +444,19 @@ async function dispatchRequest(
           }),
         };
       }
-      case "sql":
-        // Arbitrary agent queries can run for seconds; they must not hold the daemon thread.
+      case "health":
+        // This fixed, indexed read stays available even when both agent readers are occupied.
         return {
           id: request.id,
           ok: true,
-          result: await dbWorker.run("sql", request.query),
+          result: decodeHealth(await dbWorker.run("sql", HEALTH_QUERY)),
+        };
+      case "sql":
+        // Arbitrary queries must never hold up ingestion, maintenance or other readers.
+        return {
+          id: request.id,
+          ok: true,
+          result: await context.sqlReader.query(request.query, signal),
         };
       case "integrations-list":
         reconcileAbandonedAuthSessions(db);

@@ -3,6 +3,7 @@ export type DaemonRequest =
   // Keeps the connection open; the daemon then writes a DaemonEvent line whenever state the
   // UI shows has changed, so clients re-read instead of polling.
   | { id: string; command: "subscribe" }
+  | { id: string; command: "health" }
   | { id: string; command: "status" }
   | { id: string; command: "doctor" }
   | { id: string; command: "telemetry-app-launched"; appVersion: string }

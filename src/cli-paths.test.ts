@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { isDirectInvocation, resolvePermissionsScriptPath } from "./cli.js";
+import { isDirectInvocation, resolvePermissionsScriptPath } from "./cli-common.js";
 
 describe("cli path resolution", () => {
   const tempDirs: string[] = [];

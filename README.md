@@ -70,6 +70,20 @@ cued sync run contacts
 
 Use `cued setup` any time you want to revisit install state, permissions, and next actions from one screen.
 
+### Check coverage before a query
+
+Run `cued health` for compact JSON from the running daemon. It reports pending or failed
+projection and search work, account authentication, and the most recent finished sync
+or resume attempt (Unix milliseconds). Disabled accounts with retained messages are
+included as historical sources. A completed attempt does not guarantee full history.
+Use `cued doctor` for permission and helper checks.
+
+The experimental daemon runs up to two concurrent agent SQL queries in separate
+read-only processes. A third concurrent read receives a busy error. Readers close
+after 15 seconds idle. Each query stops on client disconnect or after 30 seconds,
+whichever comes first. The CLI timeout defaults to 10 seconds. A timeout no longer
+replays the query locally.
+
 ### Verify the install
 
 After setup has finished and the CLI symlink exists:
