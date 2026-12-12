@@ -56,6 +56,7 @@ it("reads coverage without counting message history or exposing payloads", () =>
           activity: "running",
           lastRun: "failed",
           finishedAt: 2,
+          lastProjectionFailureAt: null,
         },
         {
           platform: "slack",
@@ -65,9 +66,19 @@ it("reads coverage without counting message history or exposing payloads", () =>
           activity: "queued",
           lastRun: null,
           finishedAt: null,
+          lastProjectionFailureAt: null,
         },
       ],
     });
+    db.orm().run(sql`INSERT INTO raw_event_projection_failures
+      (raw_event_rowid,raw_event_id,platform,account_key,entity_kind,event_kind,error_message,failed_at)
+      VALUES (1,'e1','slack','b','message','created','private',6),
+        (2,'e2','slack','b','message','created','private',4),
+        (3,'e3','gmail','a','message','created','private',8)`);
+    const gaps = check();
+    expect(gaps.projectionFailures).toBe(true);
+    expect(gaps.accounts.map((a) => a.lastProjectionFailureAt)).toEqual([null, 6]);
+    expect(JSON.stringify(gaps)).not.toContain("private");
     db.orm().run(sql`UPDATE sync_runs SET status='projecting' WHERE id='3'`);
     expect(check().accounts[0]?.activity).toBe("running");
     db.orm().run(sql`INSERT INTO conversations(id,platform,account_key,source_conversation_key,type,created_at,updated_at)
@@ -81,8 +92,9 @@ it("reads coverage without counting message history or exposing payloads", () =>
     db.orm().run(sql`UPDATE integration_states SET metadata_json='invalid' WHERE account_key='b'`);
     expect(check().omittedAccounts).toBe(true);
     expect(check().accounts.map((a) => a.account)).toEqual(["a"]);
+    expect(check().accounts[0]?.lastProjectionFailureAt).toBeNull();
     const plan = db.executeReadOnlySql(`EXPLAIN QUERY PLAN ${HEALTH_QUERY}`);
-    expect(JSON.stringify(plan)).not.toMatch(/SCAN (?:m|s|a|raw_events)\b/);
+    expect(JSON.stringify(plan)).not.toMatch(/SCAN (?:m|s|a|f|raw_events)\b/);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
