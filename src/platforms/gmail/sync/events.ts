@@ -223,6 +223,12 @@ export function buildGmailRawEvents(input: {
         sentAt,
         content: subject ? `Subject: ${subject}\n\n${content}` : content,
         service: "gmail",
+        // Preserve the provider's observation. Authorship alone is also true for drafts.
+        status: message.labelIds?.includes("DRAFT")
+          ? "draft"
+          : message.labelIds?.includes("SENT")
+            ? "sent"
+            : null,
         isFromMe: sender === selfEmail,
         attachments,
       } satisfies MessagePayload,

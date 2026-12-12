@@ -53,6 +53,8 @@ public enum Preview {
     PreviewCase(name: "platforms-browser-download", page: 2),
     PreviewCase(name: "platforms-browser-failed", page: 2),
     PreviewCase(name: "use-cases", page: 3),
+    PreviewCase(name: "use-cases-empty", page: 3),
+    PreviewCase(name: "use-cases-no-agent", page: 3),
     PreviewCase(name: "application-home", page: 4),
   ]
 
@@ -130,7 +132,7 @@ private struct PreviewFixture {
 
   var permissions: [PermissionStatus] {
     switch name {
-    case "permissions-granted", "platforms-mixed", "platforms-browser-download",
+    case "permissions-granted", "platforms-mixed", "platforms-browser-download", "use-cases", "use-cases-no-agent",
       "platforms-browser-failed":
       return [
         permission("contacts", "granted", "Contacts access is granted", ["--contacts"]),
@@ -159,7 +161,7 @@ private struct PreviewFixture {
 
   var integrations: [IntegrationStatus] {
     switch name {
-    case "platforms-mixed", "application-home":
+    case "platforms-mixed", "application-home", "use-cases", "use-cases-no-agent":
       return [
         integration("contacts", "local", "Contacts.app", "authorized", true, contactsStats),
         integration("imessage", "local", "Messages", "authorized", true, messagesStats),
@@ -199,7 +201,7 @@ private struct PreviewFixture {
 
   var relationshipSummary: RelationshipSummary {
     switch name {
-    case "application-home":
+    case "application-home", "use-cases", "use-cases-no-agent":
       return RelationshipSummary(
         messages: 35_853,
         contacts: 2_319,
@@ -232,8 +234,8 @@ private struct PreviewFixture {
         (
           target,
           AgentTargetStatus(
-            readiness: .ready,
-            detail: "\(target.title) is ready for preview."
+            readiness: name == "use-cases-no-agent" ? .missing : .ready,
+            detail: "\(target.title) preview"
           )
         )
       }

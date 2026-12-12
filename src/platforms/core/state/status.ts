@@ -24,6 +24,7 @@ import {
   REQUESTABLE_INTEGRATION_PLATFORM_VALUES,
 } from "../types.js";
 import { buildLocalIntegrationStates } from "./local.js";
+import { isGeneratedPendingAccountKey, isHiddenGeneratedPendingIntegrationRow } from "./pending.js";
 import type {
   AuthSessionSummary,
   IntegrationRowLike,
@@ -33,6 +34,7 @@ import type {
 } from "./types.js";
 
 export { getContactsAuthState, getIMessageAuthState } from "./local.js";
+export { isGeneratedPendingAccountKey } from "./pending.js";
 
 function summarizeIntegrationCapability(
   platform: Platform,
@@ -125,8 +127,6 @@ const REQUESTABLE_INTEGRATIONS: Record<string, RequestableIntegrationConfig> = {
   },
 };
 
-const SLACK_PENDING_ACCOUNT_KEY_PREFIX = "pending-slack-";
-const GMAIL_PENDING_ACCOUNT_KEY_PREFIX = "pending-gmail-";
 const AUTH_SESSION_STALE_AFTER_MS = 15 * 60 * 1000;
 const AUTH_SESSION_ABANDONED_ERROR = "Auth session ended before Cued received a completion event";
 const AUTH_SESSION_EXPIRED_ERROR = "Auth session expired before completion";
@@ -178,7 +178,7 @@ export function getChromiumProfileDir(platform: Platform, accountKey: string): s
 }
 
 function isGeneratedPendingSlackAccountKey(accountKey: string): boolean {
-  return accountKey.startsWith(SLACK_PENDING_ACCOUNT_KEY_PREFIX);
+  return isGeneratedPendingAccountKey("slack", accountKey);
 }
 
 export function shouldAppendAccountKeyToDisplayName(
@@ -331,24 +331,6 @@ export function isUserRemovedIntegrationMetadata(
 export function isUserRemovedIntegrationRow(row: IntegrationStateRow): boolean {
   const metadata = safeParseJsonRecord(row.metadata_json, "integration_states.metadata_json");
   return isUserRemovedIntegrationMetadata(metadata);
-}
-
-export function isGeneratedPendingAccountKey(platform: Platform, accountKey: string): boolean {
-  if (platform === "gmail") {
-    return accountKey.startsWith(GMAIL_PENDING_ACCOUNT_KEY_PREFIX);
-  }
-  if (platform === "slack") {
-    return accountKey.startsWith(SLACK_PENDING_ACCOUNT_KEY_PREFIX);
-  }
-  return false;
-}
-
-function isHiddenGeneratedPendingIntegrationRow(row: IntegrationStateRow): boolean {
-  return (
-    isGeneratedPendingAccountKey(row.platform, row.account_key) &&
-    row.auth_state !== "requested" &&
-    row.auth_state !== "in_progress"
-  );
 }
 
 function isHiddenIntegrationRow(row: IntegrationStateRow): boolean {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { CUED_SOCKET_PATH } from "./core/config.js";
-import type { DaemonRequest, DaemonResponse } from "./runtime/ipc.js";
+import { type DaemonRequest, type DaemonResponse, onDaemonLine } from "./runtime/ipc.js";
 
 const DAEMON_CONNECT_RETRY_DELAYS_MS = [100, 250, 500] as const;
 const DEFAULT_DAEMON_REQUEST_TIMEOUT_MS = 10_000;
@@ -45,9 +45,8 @@ export async function sendDaemonRequest(request: DaemonRequestInput): Promise<Da
 function sendSingleDaemonRequest(request: DaemonRequest): Promise<DaemonResponse> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(CUED_SOCKET_PATH);
-    let buffer = "";
     let settled = false;
-    const timeoutMs = getDaemonRequestTimeoutMs();
+    const timeoutMs = getDaemonRequestTimeoutMs(request.command);
     const timeout = setTimeout(() => {
       if (settled) {
         return;
@@ -70,24 +69,19 @@ function sendSingleDaemonRequest(request: DaemonRequest): Promise<DaemonResponse
       socket.write(`${JSON.stringify(request)}\n`);
     });
 
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      const newlineIndex = buffer.indexOf("\n");
-      if (newlineIndex >= 0) {
-        const line = buffer.slice(0, newlineIndex);
+    onDaemonLine(socket, (line) => {
+      finish(() => {
         socket.end();
-        finish(() => {
-          try {
-            resolve(JSON.parse(line) as DaemonResponse);
-          } catch (error) {
-            reject(
-              new Error(
-                `Invalid daemon response: ${error instanceof Error ? error.message : String(error)}`,
-              ),
-            );
-          }
-        });
-      }
+        try {
+          resolve(JSON.parse(line) as DaemonResponse);
+        } catch (error) {
+          reject(
+            new Error(
+              `Invalid daemon response: ${error instanceof Error ? error.message : String(error)}`,
+            ),
+          );
+        }
+      });
     });
 
     socket.on("error", (error) => {
@@ -96,11 +90,11 @@ function sendSingleDaemonRequest(request: DaemonRequest): Promise<DaemonResponse
   });
 }
 
-function getDaemonRequestTimeoutMs(): number {
+function getDaemonRequestTimeoutMs(command: DaemonRequest["command"]): number {
   const configured = Number(process.env.CUED_DAEMON_REQUEST_TIMEOUT_MS);
-  return Number.isFinite(configured) && configured > 0
-    ? Math.trunc(configured)
-    : DEFAULT_DAEMON_REQUEST_TIMEOUT_MS;
+  if (Number.isFinite(configured) && configured > 0) return Math.trunc(configured);
+  // Fetch includes provider I/O and a bounded 15-second native PDF extraction.
+  return command === "attachment-fetch" ? 30_000 : DEFAULT_DAEMON_REQUEST_TIMEOUT_MS;
 }
 
 export function isDaemonConnectionUnavailable(error: unknown): boolean {

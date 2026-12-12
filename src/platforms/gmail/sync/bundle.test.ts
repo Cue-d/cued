@@ -166,6 +166,30 @@ describe("Gmail sync bundle", () => {
     );
   });
 
+  it("distinguishes observed drafts and sent mail without assuming unlabeled mail was sent", () => {
+    const labels = [["DRAFT"], ["SENT"], ["DRAFT", "SENT"], ["INBOX"], undefined];
+    const events = buildGmailRawEvents({
+      accountKey: "me@example.com",
+      emailAddress: "me@example.com",
+      observedAt: 1700000000000,
+      messages: labels.map((labelIds, i) => ({
+        ...gmailMessage({
+          id: String(i),
+          threadId: "thread",
+          from: "me@example.com",
+          to: "friend@example.com",
+        }),
+        labelIds,
+      })),
+    });
+    const messages = events.filter((e) => e.entityKind === "message").map((e) => e.payload);
+    expect(messages).toEqual(
+      ["draft", "sent", "draft", null, null].map((status) =>
+        expect.objectContaining({ isFromMe: true, status }),
+      ),
+    );
+  });
+
   it("merges participants across messages in the same Gmail thread", () => {
     const rawEvents = buildGmailRawEvents({
       accountKey: "me@example.com",

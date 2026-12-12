@@ -41,6 +41,7 @@ import {
   ResilientDbWorker,
   ThreadDbWorker,
 } from "../../db/db-worker.js";
+import { SqlReader } from "../../db/sql-reader.js";
 import { scheduleLegacyBrowserProfileCleanup } from "../../platforms/core/auth/legacy-browser-profiles.js";
 import {
   buildAdapterInvocationEnv,
@@ -1670,7 +1671,9 @@ export async function runDaemon(): Promise<void> {
         managedIntegrationRefresh = null;
       });
   };
+  const sqlReader = new SqlReader(db.dbPath);
   const requestContext: DaemonRequestContext = {
+    sqlReader,
     db,
     telemetry,
     activeAuthSessions,
@@ -1783,6 +1786,7 @@ export async function runDaemon(): Promise<void> {
       details: daemonIdentity,
     });
     server.close();
+    sqlReader.close();
     await telemetry.close();
     readModel.close();
     await dbWorker.close();

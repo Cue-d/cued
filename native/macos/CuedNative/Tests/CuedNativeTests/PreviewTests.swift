@@ -16,6 +16,8 @@ final class PreviewTests: XCTestCase {
         "platforms-browser-download",
         "platforms-browser-failed",
         "use-cases",
+        "use-cases-empty",
+        "use-cases-no-agent",
         "application-home",
       ]
     )

@@ -223,7 +223,7 @@ enum CLIError: Error, LocalizedError {
   var errorDescription: String? {
     switch self {
     case .invalidCommand:
-      return "usage: CuedNative contacts dump|status|watch | CuedNative imessage dump [--db-path PATH] [--after-rowid N] [--mutations-after-rowid N] [--limit N] | CuedNative imessage watch [--db-path PATH] | CuedNative callhistory dump [--db-path PATH] [--chat-db-path PATH] [--after-pk N] [--limit N] | CuedNative callhistory watch [--db-path PATH] | CuedNative browser open --url URL | CuedNative browser close --url-prefix PREFIX | CuedNative auth open --platform PLATFORM --account-key KEY --session-id ID --db-path PATH | CuedNative auth qr --title TITLE --subtitle TEXT --uri URI | CuedNative login-item status|enable|disable | CuedNative --menu-bar"
+      return "usage: CuedNative attachments pdf-text PATH MAX_CHARS | CuedNative contacts dump|status|watch | CuedNative imessage dump [--db-path PATH] [--after-rowid N] [--mutations-after-rowid N] [--limit N] | CuedNative imessage watch [--db-path PATH] | CuedNative callhistory dump [--db-path PATH] [--chat-db-path PATH] [--after-pk N] [--limit N] | CuedNative callhistory watch [--db-path PATH] | CuedNative browser open --url URL | CuedNative browser close --url-prefix PREFIX | CuedNative auth open --platform PLATFORM --account-key KEY --session-id ID --db-path PATH | CuedNative auth qr --title TITLE --subtitle TEXT --uri URI | CuedNative login-item status|enable|disable | CuedNative --menu-bar"
     case .invalidOption(let message):
       return message
     case .contactsAccessDenied:
@@ -348,6 +348,11 @@ struct Command {
     }
 
     switch (arguments[0], arguments[1]) {
+    case ("attachments", "pdf-text"):
+      guard arguments.count == 4, let limit = Int(arguments[3]), limit > 0 else {
+        throw CLIError.invalidOption("attachments pdf-text requires a path and positive character limit")
+      }
+      try writeJSON(PDFText.extract(from: URL(fileURLWithPath: arguments[2]), limit: limit))
     case ("contacts", "dump"):
       try writeJSON(dumpContacts())
     case ("contacts", "status"):

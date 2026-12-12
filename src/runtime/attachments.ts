@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import {
@@ -7,7 +6,6 @@ import {
   createWriteStream,
   existsSync,
   mkdirSync,
-  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -20,7 +18,6 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve, sep } from "node:path";
-import { promisify } from "node:util";
 import {
   CUED_ATTACHMENTS_OBJECTS_DIR,
   CUED_ATTACHMENTS_TMP_DIR,
@@ -30,25 +27,12 @@ import {
 import { safeParseJsonRecord } from "../db/codecs.js";
 import type { AttachmentCacheRow, CuedDatabase, MessageAttachmentRow } from "../db/database.js";
 import { loadIntegrationSecret } from "../platforms/core/secrets/keychain.js";
+import { indexAttachmentText } from "./attachments-text.js";
 
-const execFileAsync = promisify(execFile);
 const DEFAULT_ATTACHMENT_CACHE_LIMIT_BYTES = 10 * 1024 * 1024 * 1024;
 const DEFAULT_ATTACHMENT_FETCH_MAX_BYTES = 100 * 1024 * 1024;
 const DEFAULT_ATTACHMENT_DISK_RESERVE_BYTES = 512 * 1024 * 1024;
-const DEFAULT_ATTACHMENT_TEXT_EXTRACT_MAX_BYTES = 25 * 1024 * 1024;
-const DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS = 5 * 1024 * 1024;
 const MAX_ATTACHMENT_REDIRECTS = 5;
-const TEXT_MIME_TYPES = new Set([
-  "application/json",
-  "application/ld+json",
-  "application/xml",
-  "application/x-ndjson",
-  "text/csv",
-  "text/html",
-  "text/markdown",
-  "text/plain",
-  "text/xml",
-]);
 
 export interface ListedAttachment {
   attachment: MessageAttachmentRow;
@@ -142,31 +126,12 @@ function expandHomePath(candidate: string | null): string | null {
   return candidate;
 }
 
-function normalizeTextExtractorMimeType(mimeType: string | null, filename: string | null): boolean {
-  const normalizedMime = mimeType?.trim().toLowerCase() ?? "";
-  if (normalizedMime.startsWith("text/") || TEXT_MIME_TYPES.has(normalizedMime)) {
-    return true;
-  }
-
-  const extension = extname(filename ?? "").toLowerCase();
-  return [".txt", ".md", ".markdown", ".json", ".csv", ".html", ".xml", ".log"].includes(extension);
-}
-
-function isPdf(mimeType: string | null, filename: string | null): boolean {
-  return (
-    (mimeType?.trim().toLowerCase() ?? "") === "application/pdf" ||
-    extname(filename ?? "").toLowerCase() === ".pdf"
-  );
-}
-
-function preferredExtension(attachment: MessageAttachmentRow, mimeType: string | null): string {
-  const fromName = extname(
-    attachment.filename ?? attachment.local_path ?? attachment.remote_url ?? "",
-  );
+function preferredExtension(filename: string | null, mimeType: string | null): string {
+  const fromName = extname(filename ?? "");
   if (fromName) {
     return fromName.toLowerCase();
   }
-  switch ((mimeType ?? attachment.mime_type ?? "").toLowerCase()) {
+  switch (mimeType?.split(";", 1)[0]?.trim().toLowerCase()) {
     case "application/pdf":
       return ".pdf";
     case "application/json":
@@ -924,85 +889,6 @@ async function acquireAttachmentPayload(
   throw new Error(`Attachment does not have a fetchable source: ${attachment.id}`);
 }
 
-async function extractTextContent(
-  localPath: string,
-  attachment: MessageAttachmentRow,
-  effective: { mimeType?: string | null; filename?: string | null } = {},
-): Promise<{
-  extractor: string | null;
-  status: string;
-  text: string | null;
-  lastError: string | null;
-}> {
-  const mimeType = effective.mimeType ?? attachment.mime_type;
-  const filename = effective.filename ?? attachment.filename;
-  const sourceSize = statSync(localPath).size;
-  if (sourceSize > DEFAULT_ATTACHMENT_TEXT_EXTRACT_MAX_BYTES) {
-    return {
-      extractor: null,
-      status: "skipped_large",
-      text: null,
-      lastError: `Attachment text extraction skipped because file is too large (${sourceSize} bytes > ${DEFAULT_ATTACHMENT_TEXT_EXTRACT_MAX_BYTES} bytes)`,
-    };
-  }
-  if (normalizeTextExtractorMimeType(mimeType, filename)) {
-    const rawContent = readFileSync(localPath, "utf8");
-    const content = rawContent.slice(0, DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS);
-    return {
-      extractor: "utf8",
-      status: "ready",
-      text: content,
-      lastError:
-        rawContent.length > DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS
-          ? `Attachment text was truncated to ${DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS} characters`
-          : null,
-    };
-  }
-
-  if (isPdf(mimeType, filename) && process.platform === "darwin") {
-    try {
-      const { stdout } = await execFileAsync("mdls", [
-        "-raw",
-        "-name",
-        "kMDItemTextContent",
-        localPath,
-      ]);
-      const normalized = stdout.trim();
-      if (!normalized || normalized === "(null)") {
-        return {
-          extractor: null,
-          status: "unsupported",
-          text: null,
-          lastError: null,
-        };
-      }
-      return {
-        extractor: "mdls",
-        status: "ready",
-        text: normalized.slice(0, DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS),
-        lastError:
-          normalized.length > DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS
-            ? `Attachment text was truncated to ${DEFAULT_ATTACHMENT_TEXT_CONTENT_MAX_CHARS} characters`
-            : null,
-      };
-    } catch {
-      return {
-        extractor: null,
-        status: "unsupported",
-        text: null,
-        lastError: null,
-      };
-    }
-  }
-
-  return {
-    extractor: null,
-    status: "unsupported",
-    text: null,
-    lastError: null,
-  };
-}
-
 function buildListedAttachment(
   db: CuedDatabase,
   attachment: MessageAttachmentRow,
@@ -1066,21 +952,12 @@ export async function fetchAttachment(
   const existing = db.getAttachmentCacheEntry(attachment.id, variant);
   if (existing?.status === "ready" && existing.cache_path && existsSync(existing.cache_path)) {
     db.touchAttachmentCacheEntry(attachment.id, variant, now());
-    if (input.extractText !== false && !db.getAttachmentContent(attachment.id)) {
-      const extracted = await extractTextContent(existing.cache_path, attachment, {
+    if (input.extractText !== false) {
+      await indexAttachmentText(db, attachment, {
+        localPath: existing.cache_path,
         mimeType: existing.mime_type ?? attachment.mime_type,
         filename: attachment.filename,
-      });
-      db.upsertAttachmentContent({
-        attachmentId: attachment.id,
-        extractor: extracted.extractor,
-        status: extracted.status,
-        textContent: extracted.text,
-        mimeType: existing.mime_type ?? attachment.mime_type,
-        extractedAt: extracted.status === "ready" ? now() : null,
-        lastError: extracted.lastError,
-        filename: attachment.filename,
-        title: attachment.title,
+        previous: db.getAttachmentContent(attachment.id),
       });
     }
     return {
@@ -1121,7 +998,7 @@ export async function fetchAttachment(
     const { sizeBytes, sha256 } = await hashFile(tempPath);
     enforceAttachmentByteCeiling(sizeBytes, maxBytes);
 
-    const objectPath = materializeObjectPath(sha256, preferredExtension(attachment, mimeType));
+    const objectPath = materializeObjectPath(sha256, preferredExtension(filename, mimeType));
     if (!existsSync(objectPath)) {
       renameSync(tempPath, objectPath);
     } else {
@@ -1143,18 +1020,7 @@ export async function fetchAttachment(
     });
 
     if (input.extractText !== false) {
-      const extracted = await extractTextContent(objectPath, attachment, { mimeType, filename });
-      db.upsertAttachmentContent({
-        attachmentId: attachment.id,
-        extractor: extracted.extractor,
-        status: extracted.status,
-        textContent: extracted.text,
-        mimeType: mimeType ?? attachment.mime_type,
-        extractedAt: extracted.status === "ready" ? now() : null,
-        lastError: extracted.lastError,
-        filename,
-        title: attachment.title,
-      });
+      await indexAttachmentText(db, attachment, { localPath: objectPath, mimeType, filename });
     }
 
     ensureWithinLimit(db, input.cacheLimitBytes, { attachmentId: attachment.id, variant });

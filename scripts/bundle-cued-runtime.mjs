@@ -45,6 +45,7 @@ export const RUNTIME_ENTRY_POINTS = [
   "cli.ts",
   // Database worker thread: src/db/db-worker.ts.
   "db/db-worker-thread.ts",
+  "db/sql-reader-process.ts",
   // Platform sync workers: src/platforms/core/registry.ts.
   "platforms/imessage/worker.ts",
   "platforms/discord/sync/worker.ts",

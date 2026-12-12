@@ -37,6 +37,8 @@ export interface MessageFtsIndexBacklog {
   pending: number;
 }
 
+const MAX_SQL_RESULT_BYTES = 4 * 1024 * 1024;
+
 export function executeReadOnlySql(sqlite: Database.Database, query: string): unknown[] {
   const trimmed = query.trim();
   if (trimmed.length === 0) {
@@ -49,7 +51,18 @@ export function executeReadOnlySql(sqlite: Database.Database, query: string): un
   if (statement.reader === false) {
     throw new Error("Only read-only queries are supported");
   }
-  return statement.all();
+  // Count the compact JSON array as SQLite yields rows. An oversized result must
+  // never reach the daemon's IPC parser, and a partial answer would mislead callers.
+  const rows: unknown[] = [];
+  let bytes = 2; // []
+  for (const row of statement.iterate()) {
+    bytes += Buffer.byteLength(JSON.stringify(row)) + (rows.length ? 1 : 0);
+    if (bytes > MAX_SQL_RESULT_BYTES) {
+      throw new Error("SQL result exceeds 4 MiB. Select fewer columns or paginate with LIMIT.");
+    }
+    rows.push(row);
+  }
+  return rows;
 }
 
 type CountedTable =

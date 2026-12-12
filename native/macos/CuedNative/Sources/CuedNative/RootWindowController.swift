@@ -7,6 +7,17 @@ import SwiftUI
 struct SkillInstallResponse: Decodable {
   let ok: Bool
   let error: String?
+
+  static func failure(_ result: (status: Int32, stdout: String, stderr: String)?) -> String? {
+    let response = result.flatMap { decodeCLIJSON(Self.self, status: $0.status, stdout: $0.stdout) }
+    if response?.ok == true { return nil }
+    for detail in [response?.error, result?.stderr] {
+      if let text = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+        return text
+      }
+    }
+    return "Run `cued skill install-global` from Terminal to retry."
+  }
 }
 
 struct RootSnapshotResponse: Decodable {
@@ -592,23 +603,11 @@ final class RootWindowController: NSWindowController {
       let installCommandResult = await Task.detached(priority: .userInitiated) { [daemonSupervisor] in
         daemonSupervisor.runCLI(arguments: ["skill", "install-global"])
       }.value
-      let installResult: SkillInstallResponse? =
-        installCommandResult.flatMap { result in
-          decodeCLIJSON(SkillInstallResponse.self, status: result.status, stdout: result.stdout)
-        }
-      let installFailed = ((installCommandResult?.status ?? 1) != 0 || installResult?.ok == false)
-
       refresh()
-      if installFailed {
+      if let error = SkillInstallResponse.failure(installCommandResult) {
         let alert = NSAlert()
         alert.messageText = "Cued could not install the global skill."
-        let stderr = installCommandResult?.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackMessage =
-          (stderr?.isEmpty == false ? stderr : nil)
-          ?? "Run `cued skill install-global` from Terminal to retry."
-        alert.informativeText =
-          installResult?.error
-          ?? fallbackMessage
+        alert.informativeText = error
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
         alert.runModal()
@@ -617,6 +616,8 @@ final class RootWindowController: NSWindowController {
   }
 
   private func launchAgentExample(exampleID: AgentExampleID, target: AgentTarget) {
+    guard !viewModel.isLaunchingExample else { return }
+    viewModel.isLaunchingExample = true
     viewModel.showAgentLaunchFeedback(
       AgentLaunchFeedback(
         title: "Preparing \(target.title)",
@@ -627,6 +628,7 @@ final class RootWindowController: NSWindowController {
     let daemonSupervisor = self.daemonSupervisor
     let skillAlreadyInstalled = viewModel.globalSkillStatus.installed
     Task { [daemonSupervisor, skillAlreadyInstalled] in
+      defer { viewModel.isLaunchingExample = false }
       if let installError = await Self.installGlobalSkillIfNeeded(
         daemonSupervisor: daemonSupervisor,
         alreadyInstalled: skillAlreadyInstalled
@@ -642,7 +644,7 @@ final class RootWindowController: NSWindowController {
         return
       }
 
-      let feedback = AgentLaunchService.launch(exampleID: exampleID, target: target)
+      let feedback = await AgentLaunchService.launch(exampleID: exampleID, target: target)
       viewModel.showAgentLaunchFeedback(feedback)
       refreshAgentTargets(force: true)
     }
@@ -676,15 +678,7 @@ final class RootWindowController: NSWindowController {
       daemonSupervisor.runCLI(arguments: ["skill", "install-global"])
     }.value
 
-    guard result?.status == 0 else {
-      let stderr = result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-      if stderr?.isEmpty == false {
-        return stderr
-      }
-      return "Run `cued skill install-global` from Terminal, then retry the example."
-    }
-
-    return nil
+    return SkillInstallResponse.failure(result)
   }
 
   private func finishSetup() {

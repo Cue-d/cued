@@ -247,6 +247,7 @@ public final class RootViewModel: ObservableObject {
   @Published public var relationshipSummary = RelationshipSummary()
   @Published public var agentTargetStatuses = defaultAgentTargetStatuses()
   @Published public var agentLaunchFeedback: AgentLaunchFeedback?
+  @Published public var isLaunchingExample = false
   @Published public var hasLoadedSnapshot = false
   /// Set while a sign-in window waits on a browser, or just failed to get one.
   @Published public var signInBrowser: SignInBrowserStatus?
