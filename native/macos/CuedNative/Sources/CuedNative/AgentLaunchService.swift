@@ -28,8 +28,6 @@ enum AgentLaunchService {
     }
 
     let prompt = exampleID.prompt
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(prompt, forType: .string)
 
     let workspace: String
     do {
@@ -37,7 +35,7 @@ enum AgentLaunchService {
     } catch {
       return AgentLaunchFeedback(
         title: "Couldn’t open a workspace",
-        detail: "Paste the copied prompt into your agent on this Mac.",
+        detail: "Use Copy prompt and paste it into your agent on this Mac.",
         isError: true
       )
     }
@@ -46,13 +44,13 @@ enum AgentLaunchService {
     case .codexApp:
       return launchCodexApp(workspace: workspace, prompt: prompt)
     case .codexCLI:
-      return launchCommandFileAgent(
-        title: "Opened Codex CLI",
+      return await launchCommandFileAgent(
+        agent: "Codex CLI",
         command: "cd \(shellEscape(workspace)) && codex \(shellEscape(prompt))"
       )
     case .claudeCode:
-      return launchCommandFileAgent(
-        title: "Opened Claude Code",
+      return await launchCommandFileAgent(
+        agent: "Claude Code",
         command: "cd \(shellEscape(workspace)) && claude \(shellEscape(prompt))"
       )
     }
@@ -197,30 +195,29 @@ enum AgentLaunchService {
     guard let url = components.url else {
       return AgentLaunchFeedback(
         title: "Codex App did not open",
-        detail: "Could not build the Codex deep link. The prompt is copied as a fallback.",
+        detail: "Use Copy prompt and paste it into a new Codex session.",
         isError: true
       )
     }
 
     if NSWorkspace.shared.open(url) {
       return AgentLaunchFeedback(
-        title: "Opened Codex App",
-        detail: "Codex opened a new thread with the example prompt."
+        title: "Opening Codex App",
+        detail: "If the question doesn’t appear, use Copy prompt and paste it into Codex."
       )
     }
 
     return AgentLaunchFeedback(
       title: "Codex App did not open",
-      detail: "The prompt is copied. Open Codex manually and paste it into a new session.",
+      detail: "Use Copy prompt and paste it into a new Codex session.",
       isError: true
     )
   }
 
-  @MainActor
-  private static func launchCommandFileAgent(
-    title: String,
+  private nonisolated static func launchCommandFileAgent(
+    agent: String,
     command: String
-  ) -> AgentLaunchFeedback {
+  ) async -> AgentLaunchFeedback {
     do {
       let scriptURL = try writeCommandFile(command: command)
       let process = Process()
@@ -228,24 +225,20 @@ enum AgentLaunchService {
       process.arguments = ["-a", "Terminal", scriptURL.path]
       try process.run()
       process.waitUntilExit()
-      guard process.terminationStatus == 0 else {
+      if process.terminationStatus == 0 {
         return AgentLaunchFeedback(
-          title: "\(title) failed",
-          detail: "Terminal did not open the generated command file. The prompt is copied as a fallback.",
-          isError: true
+          title: "Opening \(agent) in Terminal",
+          detail: "If the question doesn’t appear, use Copy prompt and paste it into \(agent)."
         )
       }
-      return AgentLaunchFeedback(
-        title: title,
-        detail: "Terminal opened with the selected prompt."
-      )
     } catch {
-      return AgentLaunchFeedback(
-        title: "\(title) failed",
-        detail: "Could not create the Terminal command file. The prompt is copied as a fallback.",
-        isError: true
-      )
+      // The same manual fallback works for file creation and launch failures.
     }
+    return AgentLaunchFeedback(
+      title: "Couldn’t open \(agent)",
+      detail: "Use Copy prompt and paste it into \(agent).",
+      isError: true
+    )
   }
 
   private nonisolated static func writeCommandFile(command: String) throws -> URL {

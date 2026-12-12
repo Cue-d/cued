@@ -12,10 +12,10 @@ export const HEALTH_QUERY = `
     FROM integration_states
   ), accounts AS (
     SELECT i.platform, i.account_key, i.enabled, i.auth_state, r.status, r.finished_at,
-      (SELECT a.status FROM sync_runs a
+      (SELECT CASE WHEN a.status = 'queued' THEN 'queued' ELSE 'running' END FROM sync_runs a
        WHERE a.platform = i.platform AND a.account_key = i.account_key
-         AND a.status IN ('running','queued') AND a.run_type IN ('sync','sync_resume')
-       ORDER BY a.status DESC LIMIT 1) AS activity
+         AND a.status IN ('ingesting','projecting','queued') AND a.run_type IN ('sync','sync_resume')
+       ORDER BY (a.status = 'queued') LIMIT 1) AS activity
     FROM sources i
     LEFT JOIN sync_runs r ON r.id = (
       SELECT s.id FROM sync_runs s
@@ -34,7 +34,8 @@ export const HEALTH_QUERY = `
     coalesce((SELECT max(rowid) FROM raw_events),0) >
       coalesce((SELECT projection_watermark FROM projection_state WHERE singleton_key='global'),0) AS projectionPending,
     EXISTS(SELECT 1 FROM raw_event_projection_failures) AS projectionFailures,
-    EXISTS(SELECT 1 FROM message_fts_index_queue WHERE status IN ('queued','indexing')) AS searchPending,
+    (EXISTS(SELECT 1 FROM message_fts_conversation_queue)
+      OR EXISTS(SELECT 1 FROM message_fts_index_queue WHERE status IN ('queued','indexing'))) AS searchPending,
     EXISTS(SELECT 1 FROM message_fts_index_queue WHERE status='failed') AS searchFailures,
     (SELECT json_group_array(json_object('platform',platform,'account',account_key,
       'enabled',enabled,'auth',auth_state,'activity',activity,'lastRun',status,'finishedAt',finished_at))
