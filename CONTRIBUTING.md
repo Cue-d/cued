@@ -10,7 +10,7 @@ Prerequisites:
 - pnpm 10
 - macOS 13+ on Apple Silicon for the packaged app path
 - Swift 6 for native macOS changes
-- Go 1.25.1+ for helper changes
+- Go 1.26.12+ for helper changes
 
 Common setup:
 
