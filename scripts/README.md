@@ -34,7 +34,7 @@ This script builds the packaged development app at `native/macos/dist/Cued.app`.
 - rebuilds the root TypeScript runtime
 - rebuilds the native Swift host
 - stages production Node dependencies
-- bundles the Node runtime (no browser: see [Sign-in browser](#sign-in-browser))
+- bundles the Node version in `.nvmrc` for the build architecture. When updating Node, copy both Darwin `.tar.gz` entries from the corresponding [Node release](https://nodejs.org/dist/) `SHASUMS256.txt` into `scripts/packaging/node-runtime.sha256`.
 - bundles helper binaries such as the native macOS helper, Signal helper, and WhatsApp helper
 - signs the app bundle for local execution
 

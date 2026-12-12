@@ -147,7 +147,7 @@ Gmail sync is available in official builds. While Google OAuth review is pending
 
 | Requirement | Version                      | Check             |
 | ----------- | ---------------------------- | ----------------- |
-| Node.js     | 24+                          | `node --version`  |
+| Node.js     | 24 (see `.nvmrc`)            | `node --version`  |
 | pnpm        | 10+                          | `pnpm --version`  |
 | macOS       | 13+ on Apple Silicon         | `sw_vers`         |
 | Swift       | 6+                           | `swift --version` |
