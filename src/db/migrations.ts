@@ -2356,8 +2356,11 @@ export const MIGRATIONS: Migration[] = [
       if (duplicate) db.exec("DROP INDEX IF EXISTS idx_messages_platform_message");
       // A reverse scan gives sent_at DESC, rowid DESC across conversations.
       db.exec("CREATE INDEX IF NOT EXISTS idx_messages_sent_at ON messages(sent_at)");
-      // Without statistics SQLite can scan every platform for a recent GROUP BY platform.
-      db.exec("ANALYZE idx_messages_sent_at");
+      // Don't mix fresh time estimates with stale platform and join estimates.
+      // Otherwise recent counts can scan every platform, or sparse attachment
+      // queries can walk the entire message history.
+      db.exec("ANALYZE messages");
+      if (tableExists(db, "message_attachments")) db.exec("ANALYZE message_attachments");
     },
   },
 ];

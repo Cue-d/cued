@@ -256,6 +256,12 @@ describe("CuedDatabase", () => {
         ('outgoing', 'imessage', 'local', '4', 'a', 25, 1, 1, 1),
         ('start', 'slack', 'work', '5', 'b', 10, 0, 1, 1),
         ('end', 'slack', 'work', '6', 'b', 30, 0, 1, 1);
+      ANALYZE messages;
+      -- Simulate a history import after the planner last sampled the table.
+      WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n < 1000)
+      INSERT INTO messages
+        (id, platform, account_key, platform_message_id, conversation_id, sent_at, created_at, updated_at)
+      SELECT 'old-' || n, 'slack', 'work', 'old-' || n, 'b', -n, 1, 1 FROM history;
     `);
     const recent = `SELECT id FROM messages
       WHERE sent_at >= 10 AND sent_at < 30 AND is_from_me = 0
