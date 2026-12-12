@@ -33,6 +33,7 @@ public struct RootView: View {
   @State var pendingIntegrationActionIDs = Set<String>()
   @State var pendingRemovedIntegrationIDs = Set<String>()
   @State var activePermissionGuideKey: String?
+  @State var selectedExample: AgentExampleID = .catchUp
 
   public init(
     viewModel: RootViewModel,

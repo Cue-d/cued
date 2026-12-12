@@ -6,16 +6,19 @@ enum AgentLaunchService {
   private static let codexBundleIdentifier = "com.openai.codex"
 
   nonisolated static func targetStatuses() -> [AgentTarget: AgentTargetStatus] {
-    Dictionary(
-      uniqueKeysWithValues: AgentTarget.allCases.map { target in
-        (target, status(for: target))
-      }
-    )
+    let cliStatus = codexCLIStatus()
+    return [
+      .codexApp: codexAppStatus(cliStatus: cliStatus),
+      .codexCLI: cliStatus,
+      .claudeCode: claudeCodeStatus(),
+    ]
   }
 
   @MainActor
-  static func launch(exampleID: AgentExampleID, target: AgentTarget) -> AgentLaunchFeedback {
-    let status = status(for: target)
+  static func launch(exampleID: AgentExampleID, target: AgentTarget) async -> AgentLaunchFeedback {
+    let status = await Task.detached(priority: .userInitiated) {
+      Self.status(for: target)
+    }.value
     guard status.readiness == .ready else {
       return AgentLaunchFeedback(
         title: "\(target.title) is not ready",
@@ -24,23 +27,33 @@ enum AgentLaunchService {
       )
     }
 
-    let repoPath = resolveRepoPath()
-    let prompt = prompt(for: exampleID, repoPath: repoPath)
+    let prompt = exampleID.prompt
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(prompt, forType: .string)
 
+    let workspace: String
+    do {
+      workspace = try exampleWorkspace()
+    } catch {
+      return AgentLaunchFeedback(
+        title: "Couldn’t open a workspace",
+        detail: "Paste the copied prompt into your agent on this Mac.",
+        isError: true
+      )
+    }
+
     switch target {
     case .codexApp:
-      return launchCodexApp(repoPath: repoPath, prompt: prompt)
+      return launchCodexApp(workspace: workspace, prompt: prompt)
     case .codexCLI:
       return launchCommandFileAgent(
         title: "Opened Codex CLI",
-        command: "cd \(shellEscape(repoPath)) && codex \(shellEscape(prompt))"
+        command: "cd \(shellEscape(workspace)) && codex \(shellEscape(prompt))"
       )
     case .claudeCode:
       return launchCommandFileAgent(
         title: "Opened Claude Code",
-        command: "cd \(shellEscape(repoPath)) && claude \(shellEscape(prompt))"
+        command: "cd \(shellEscape(workspace)) && claude \(shellEscape(prompt))"
       )
     }
   }
@@ -48,7 +61,7 @@ enum AgentLaunchService {
   private nonisolated static func status(for target: AgentTarget) -> AgentTargetStatus {
     switch target {
     case .codexApp:
-      return codexAppStatus()
+      return codexAppStatus(cliStatus: codexCLIStatus())
     case .codexCLI:
       return codexCLIStatus()
     case .claudeCode:
@@ -56,7 +69,7 @@ enum AgentLaunchService {
     }
   }
 
-  private nonisolated static func codexAppStatus() -> AgentTargetStatus {
+  private nonisolated static func codexAppStatus(cliStatus: AgentTargetStatus) -> AgentTargetStatus {
     guard codexAppExists() else {
       return AgentTargetStatus(
         readiness: .missing,
@@ -65,7 +78,6 @@ enum AgentLaunchService {
       )
     }
 
-    let cliStatus = codexCLIStatus()
     if cliStatus.readiness == .notLoggedIn {
       return AgentTargetStatus(
         readiness: .notLoggedIn,
@@ -173,12 +185,12 @@ enum AgentLaunchService {
   }
 
   @MainActor
-  private static func launchCodexApp(repoPath: String, prompt: String) -> AgentLaunchFeedback {
+  private static func launchCodexApp(workspace: String, prompt: String) -> AgentLaunchFeedback {
     var components = URLComponents()
     components.scheme = "codex"
     components.host = "new"
     components.queryItems = [
-      URLQueryItem(name: "path", value: repoPath),
+      URLQueryItem(name: "path", value: workspace),
       URLQueryItem(name: "prompt", value: prompt),
     ]
 
@@ -225,7 +237,7 @@ enum AgentLaunchService {
       }
       return AgentLaunchFeedback(
         title: title,
-        detail: "Terminal is running the agent in the Cued repo with the example prompt."
+        detail: "Terminal opened with the selected prompt."
       )
     } catch {
       return AgentLaunchFeedback(
@@ -251,77 +263,24 @@ enum AgentLaunchService {
     return fileURL
   }
 
-  private nonisolated static func resolveRepoPath() -> String {
-    let environment = ProcessInfo.processInfo.environment
+  // Packaged installs have no repository. Keep agents out of unrelated projects
+  // and away from the directory containing the encrypted database and sessions.
+  nonisolated static func exampleWorkspace(
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    applicationSupport: URL = URL.applicationSupportDirectory
+  ) throws -> String {
+    let manager = FileManager.default
     if let configured = trimmedEnvironmentPath(environment, name: "CUED_REPO_PATH"),
-       isCuedRepo(configured) {
+       manager.fileExists(atPath: "\(configured)/package.json"),
+       manager.fileExists(atPath: "\(configured)/native/macos/CuedNative/Package.swift") {
       return configured
     }
 
-    let home = NSHomeDirectory()
-    var candidates = [
-      FileManager.default.currentDirectoryPath,
-      Bundle.main.bundleURL.path,
-      "\(home)/Documents/Development/cued",
-      "\(home)/Documents/personal/cued",
-    ]
-    if let configuredCodexHome = trimmedEnvironmentPath(environment, name: "CODEX_HOME") {
-      candidates.append("\(configuredCodexHome)/worktrees")
-    }
-    candidates.append("\(home)/.codex/worktrees")
-
-    for candidate in candidates {
-      if let repoPath = firstCuedRepo(atOrAbove: candidate) {
-        return repoPath
-      }
-      if let repoPath = firstCuedRepoChild(in: candidate) {
-        return repoPath
-      }
-    }
-
-    return FileManager.default.currentDirectoryPath
-  }
-
-  private nonisolated static func firstCuedRepo(atOrAbove path: String) -> String? {
-    var url = URL(fileURLWithPath: path)
-    if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
-      url.deleteLastPathComponent()
-    }
-
-    while url.path != "/" {
-      if isCuedRepo(url.path) {
-        return url.path
-      }
-      url.deleteLastPathComponent()
-    }
-    return nil
-  }
-
-  private nonisolated static func firstCuedRepoChild(in path: String) -> String? {
-    let url = URL(fileURLWithPath: path)
-    guard let children = try? FileManager.default.contentsOfDirectory(
-      at: url,
-      includingPropertiesForKeys: [.isDirectoryKey],
-      options: [.skipsHiddenFiles]
-    ) else {
-      return nil
-    }
-
-    for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-      guard (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-        continue
-      }
-      if isCuedRepo(child.path) {
-        return child.path
-      }
-    }
-    return nil
-  }
-
-  private nonisolated static func isCuedRepo(_ path: String) -> Bool {
-    let fileManager = FileManager.default
-    return fileManager.fileExists(atPath: "\(path)/package.json")
-      && fileManager.fileExists(atPath: "\(path)/native/macos/CuedNative/Package.swift")
+    let directory = applicationSupport.appending(path: "Cued/Examples", directoryHint: .isDirectory)
+    try manager.createDirectory(
+      at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+    )
+    return directory.path
   }
 
   private nonisolated static func runShell(_ command: String) -> (status: Int32, stdout: String, stderr: String)? {
@@ -377,79 +336,4 @@ enum AgentLaunchService {
     return ([path] + defaults).filter { !$0.isEmpty }.joined(separator: ":")
   }
 
-}
-
-private func prompt(for exampleID: AgentExampleID, repoPath: String) -> String {
-  let header = """
-    You are operating in the Cued repo at \(repoPath).
-
-    Use Cued's local data through the cued CLI. Keep private message contents out of fixtures and broad summaries; synthesize only what the task needs.
-    """
-
-  switch exampleID {
-  case .debugSync:
-    return """
-      \(header)
-
-      Goal: debug why one Cued source is not producing useful local context.
-
-      Start with status, doctor, recent logs, permissions, integration auth state, and recent sync jobs. Prefer targeted local repair commands such as `cued integrations refresh`, `cued sync run`, `cued sync resume`, or `cued reset --source <source>` only when the evidence points there.
-
-      End with what changed, what was verified, and whether code escalation is required.
-      """
-  case .catchUp:
-    return """
-      \(header)
-
-      Goal: prove where local context changes the answer.
-
-      Use Cued read-only context to pick one recent question, thread, or relationship where a generic model would miss important context. Compare:
-      - what an agent would say with no local history
-      - what changes after reading relevant Cued messages, contacts, calls, and source metadata
-      - what action becomes possible because of the context
-
-      Return a compact before/after analysis with citations to local source types, not private message dumps. End with the smallest product improvement that would make this context easier for future agents to use. If Cued itself is unhealthy, repair the local runtime first using the ladder above.
-      """
-  case .followUps:
-    return """
-      \(header)
-
-      Goal: find a real workflow where Cued turns messages into useful work.
-
-      Search recent local context for a concrete workflow: follow-up drafting, meeting prep, recruiting, sales/customer development, school/project coordination, or another repeated task visible in the data. Avoid generic summaries.
-
-      Return:
-      - the workflow you found
-      - the local evidence that makes it real
-      - the exact output an agent should produce
-      - how to measure whether it created value
-
-      Keep this read-only unless a local Cued operational issue blocks the query. If Cued itself is unhealthy, repair the local runtime first using the ladder above.
-      """
-  case .prepPerson:
-    return """
-      \(header)
-
-      Goal: turn repeated local context into accumulated understanding.
-
-      Pick a person, project, or recurring topic from local Cued context. Build a durable brief that would still be useful next week: stable facts, open loops, preferences, unresolved questions, recent changes, and what an agent should remember before acting.
-
-      Explain which parts came from replayable history versus one-off recent messages. Do not dump private messages; synthesize. Keep the work local and read-only unless Cued needs operational repair first.
-      """
-  case .findWarmIntros:
-    return """
-      \(header)
-
-      Goal: design explicit intent and triggers for an always-on Cued agent.
-
-      Use local context to identify where a background agent would create value and where it would be noisy. Pick one candidate workflow and define:
-      - the user intent it serves
-      - the trigger conditions that should wake the agent up
-      - the context it needs before acting
-      - the action it may take
-      - the cases where it should stay silent or ask first
-
-      Return a small trigger spec that could be implemented or evaluated. Keep the work read-only unless Cued needs operational repair first.
-      """
-  }
 }

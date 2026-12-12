@@ -617,6 +617,8 @@ final class RootWindowController: NSWindowController {
   }
 
   private func launchAgentExample(exampleID: AgentExampleID, target: AgentTarget) {
+    guard !viewModel.isLaunchingExample else { return }
+    viewModel.isLaunchingExample = true
     viewModel.showAgentLaunchFeedback(
       AgentLaunchFeedback(
         title: "Preparing \(target.title)",
@@ -627,6 +629,7 @@ final class RootWindowController: NSWindowController {
     let daemonSupervisor = self.daemonSupervisor
     let skillAlreadyInstalled = viewModel.globalSkillStatus.installed
     Task { [daemonSupervisor, skillAlreadyInstalled] in
+      defer { viewModel.isLaunchingExample = false }
       if let installError = await Self.installGlobalSkillIfNeeded(
         daemonSupervisor: daemonSupervisor,
         alreadyInstalled: skillAlreadyInstalled
@@ -642,7 +645,7 @@ final class RootWindowController: NSWindowController {
         return
       }
 
-      let feedback = AgentLaunchService.launch(exampleID: exampleID, target: target)
+      let feedback = await AgentLaunchService.launch(exampleID: exampleID, target: target)
       viewModel.showAgentLaunchFeedback(feedback)
       refreshAgentTargets(force: true)
     }
