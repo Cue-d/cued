@@ -237,6 +237,111 @@ describe("CuedDatabase", () => {
     db.close();
   });
 
+  it("indexes recent messages across conversations and keeps the platform lookup", () => {
+    const db = createDb();
+    const raw = sqlite(db);
+    raw.exec(`
+      DROP INDEX idx_messages_sent_at;
+      CREATE INDEX idx_messages_platform_message ON messages(platform, account_key, platform_message_id);
+      DELETE FROM schema_migrations WHERE id = '0029_recent_messages_index';
+      INSERT INTO conversations
+        (id, platform, account_key, source_conversation_key, type, created_at, updated_at)
+      VALUES ('a', 'imessage', 'local', 'a', 'dm', 1, 1), ('b', 'slack', 'work', 'b', 'channel', 1, 1);
+      INSERT INTO messages
+        (id, platform, account_key, platform_message_id, conversation_id, sent_at, is_from_me, created_at, updated_at)
+      VALUES
+        ('first', 'imessage', 'local', '1', 'a', 20, 0, 1, 1),
+        ('old', 'slack', 'work', '2', 'b', 9, 0, 1, 1),
+        ('second', 'slack', 'work', '3', 'b', 20, 0, 1, 1),
+        ('outgoing', 'imessage', 'local', '4', 'a', 25, 1, 1, 1),
+        ('start', 'slack', 'work', '5', 'b', 10, 0, 1, 1),
+        ('end', 'slack', 'work', '6', 'b', 30, 0, 1, 1);
+      ANALYZE messages;
+      -- Simulate a history import after the planner last sampled the table.
+      WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n < 1000)
+      INSERT INTO messages
+        (id, platform, account_key, platform_message_id, conversation_id, sent_at, created_at, updated_at)
+      SELECT 'old-' || n, 'slack', 'work', 'old-' || n, 'b', -n, 1, 1 FROM history;
+    `);
+    const recent = `SELECT id FROM messages
+      WHERE sent_at >= 10 AND sent_at < 30 AND is_from_me = 0
+      ORDER BY sent_at DESC, rowid DESC LIMIT 3`;
+    const before = raw.prepare(recent).all();
+    expect(before).toEqual([{ id: "second" }, { id: "first" }, { id: "start" }]);
+    db.migrate();
+    db.migrate();
+    expect(raw.prepare(recent).all()).toEqual(before);
+    const plan = raw.prepare(`EXPLAIN QUERY PLAN ${recent}`).all() as { detail: string }[];
+    const details = plan.map((row) => row.detail).join("\n");
+    expect(details).toContain("SEARCH messages USING INDEX idx_messages_sent_at");
+    expect(details).not.toContain("USE TEMP B-TREE");
+    const grouped = `SELECT platform, is_from_me, count(*) FROM messages
+      WHERE sent_at >= 20 GROUP BY platform, is_from_me`;
+    expect(raw.prepare(`EXPLAIN QUERY PLAN ${grouped}`).all()).toContainEqual(
+      expect.objectContaining({
+        detail: expect.stringContaining("SEARCH messages USING INDEX idx_messages_sent_at"),
+      }),
+    );
+    expect(raw.prepare("PRAGMA index_list(messages)").all()).not.toContainEqual(
+      expect.objectContaining({ name: "idx_messages_platform_message" }),
+    );
+    const lookup =
+      "SELECT id FROM messages WHERE platform='slack' AND account_key='work' AND platform_message_id='3'";
+    expect(raw.prepare(lookup).get()).toEqual({ id: "second" });
+    expect(raw.prepare(`EXPLAIN QUERY PLAN ${lookup}`).all()).toContainEqual(
+      expect.objectContaining({
+        detail: expect.stringContaining("SEARCH messages USING INDEX sqlite_autoindex_messages_"),
+      }),
+    );
+    db.close();
+  });
+
+  it("lists sparse attachments in message order with and without a page limit", () => {
+    const db = createDb();
+    const raw = sqlite(db);
+    raw.exec(`
+      INSERT INTO conversations
+        (id, platform, account_key, source_conversation_key, type, created_at, updated_at)
+      VALUES ('a', 'imessage', 'local', 'a', 'dm', 1, 1);
+      INSERT INTO messages
+        (id, platform, account_key, platform_message_id, conversation_id, sent_at, created_at, updated_at)
+      VALUES ('a1', 'imessage', 'local', '1', 'a', 10, 1, 1),
+             ('a2', 'imessage', 'local', '2', 'a', 20, 1, 1);
+      ANALYZE messages;
+    `);
+    expect(db.listMessageAttachments()).toEqual([]);
+    expect(db.listMessageAttachments({ limit: 50 })).toEqual([]);
+    raw.exec(`
+      INSERT INTO message_attachments
+        (id, message_id, platform, account_key, source_attachment_key, created_at, updated_at)
+      SELECT id, id, platform, account_key, id, 1, 1 FROM messages;
+    `);
+    const all = db.listMessageAttachments();
+    expect(all.map((row) => row.id)).toEqual(["a2", "a1"]);
+    expect(db.listMessageAttachments({ limit: 50 })).toEqual(all);
+    expect(db.listMessageAttachments({ limit: 1 })).toEqual(all.slice(0, 1));
+    expect(db.listMessageAttachments({ messageId: "a1" })).toEqual(all.slice(1));
+    db.close();
+  });
+
+  it("retains the platform lookup on older schemas without a matching unique constraint", () => {
+    const db = createDb();
+    const raw = sqlite(db);
+    raw.exec(`
+      DELETE FROM schema_migrations WHERE id = '0029_recent_messages_index';
+      DROP TABLE messages;
+      CREATE TABLE messages (id TEXT UNIQUE, platform TEXT, account_key TEXT, platform_message_id TEXT, sent_at INTEGER);
+      CREATE INDEX idx_messages_platform_message ON messages(platform, account_key, platform_message_id);
+    `);
+    db.migrate();
+    const indexes = raw.prepare("PRAGMA index_list(messages)").all();
+    expect(indexes).toContainEqual(
+      expect.objectContaining({ name: "idx_messages_platform_message" }),
+    );
+    expect(indexes).toContainEqual(expect.objectContaining({ name: "idx_messages_sent_at" }));
+    db.close();
+  });
+
   it("queues message FTS indexing work once per message", () => {
     const db = createDb();
 

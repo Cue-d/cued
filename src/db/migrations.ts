@@ -2338,4 +2338,29 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    id: "0029_recent_messages_index",
+    apply: (db) => {
+      if (!columnExists(db, "messages", "sent_at")) return;
+      // Reuse pages from the redundant lookup index only if a UNIQUE constraint
+      // already indexes the same columns, in the same order and collation.
+      const duplicate = db
+        .prepare(`
+        SELECT 1 FROM pragma_index_list('messages') AS i
+        WHERE i.origin = 'u' AND NOT EXISTS (
+          SELECT * FROM pragma_index_xinfo('idx_messages_platform_message')
+          EXCEPT SELECT * FROM pragma_index_xinfo(i.name)
+        )
+      `)
+        .get();
+      if (duplicate) db.exec("DROP INDEX IF EXISTS idx_messages_platform_message");
+      // A reverse scan gives sent_at DESC, rowid DESC across conversations.
+      db.exec("CREATE INDEX IF NOT EXISTS idx_messages_sent_at ON messages(sent_at)");
+      // Don't mix fresh time estimates with stale platform and join estimates.
+      // Otherwise recent counts can scan every platform, or sparse attachment
+      // queries can walk the entire message history.
+      db.exec("ANALYZE messages");
+      if (tableExists(db, "message_attachments")) db.exec("ANALYZE message_attachments");
+    },
+  },
 ];
