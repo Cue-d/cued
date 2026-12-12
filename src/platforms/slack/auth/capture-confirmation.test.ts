@@ -23,7 +23,11 @@ describe("Slack runtime capture confirmation", () => {
   ])("diagnoses helper rejection then Node proof=%s without secrets", async (accepted) => {
     const events: string[] = [];
     const reject = vi.fn();
-    const confirm = new SlackCaptureConfirmation((event) => events.push(event));
+    const details: unknown[] = [];
+    const confirm = new SlackCaptureConfirmation((event, detail) => {
+      events.push(event);
+      details.push(detail);
+    });
     expect(
       await confirm.confirm(
         "token",
@@ -40,6 +44,9 @@ describe("Slack runtime capture confirmation", () => {
       accepted ? "node_recheck_accepted" : "node_recheck_rejected",
     ]);
     expect(reject).toHaveBeenCalledTimes(1);
+    // The log gets the workspace and Slack's code, never the error text.
+    expect(details[0]).toEqual({ team: "T1", code: "invalid_auth" });
+    expect(JSON.stringify(details)).not.toContain("secret");
   });
   it("respects helper rate limits without permanently rejecting credentials", async () => {
     let now = 0;
@@ -59,9 +66,9 @@ describe("Slack runtime capture confirmation", () => {
       reject,
     );
     now = 119999;
-    expect(confirm.ready()).toBe(false);
+    expect(confirm.ready("T1")).toBe(false);
     now++;
-    expect(confirm.ready()).toBe(true);
+    expect(confirm.ready("T1")).toBe(true);
     expect(reject).not.toHaveBeenCalled();
     expect(recheck).not.toHaveBeenCalled();
   });
@@ -78,6 +85,33 @@ describe("Slack runtime capture confirmation", () => {
     ).toBe(false);
     expect(reject).toHaveBeenCalledTimes(1);
   });
+});
+
+it("keeps trying other workspaces while one waits out a failure", async () => {
+  let now = 0;
+  const confirmation = new SlackCaptureConfirmation(
+    () => {},
+    () => now,
+  );
+  const failing = async () => {
+    throw new SlackHelperError("timed out", { errorKind: "timeout" });
+  };
+  // Two workspaces open in one sign-in window; the first tab's workspace fails every time.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    expect(await confirmation.confirm("token", session, async () => true, failing)).toBe(false);
+    expect(confirmation.ready("T1")).toBe(false);
+    expect(confirmation.ready("T2")).toBe(true);
+    now += 30_000;
+  }
+  const other = { cookie: "secret-cookie", teamId: "T2", teamName: "Two", userId: "U2" };
+  expect(
+    await confirmation.confirm(
+      "token-2",
+      other,
+      async () => true,
+      async () => ({ ok: true, team_id: "T2", user_id: "U2" }),
+    ),
+  ).toBe(true);
 });
 
 it("skips a helper-rejected first pair and allows a later captured token", async () => {

@@ -71,6 +71,35 @@ describe("Slack credential verification", () => {
   });
 });
 
+describe("Slack workspaces whose sign-in is tied to the browser", () => {
+  it("stops checking the workspace after one refusal and leaves other workspaces alone", async () => {
+    const report = vi.fn();
+    const state = new SlackVerificationState(() => 0, report);
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ ok: false, error: "invalid_auth" }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ ...success, team_id: "TOTHER" }));
+
+    expect(await verifySlackSession("xoxc-secret", "TTARGET", cookies, request, state)).toBeNull();
+    // One request, not one per cookie: every pair would be refused the same way.
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(state.ready("TTARGET")).toBe(false);
+    expect(state.browserBoundTeams()).toEqual(["TTARGET"]);
+
+    // Asking again sends nothing: repeated refused requests can get the browser signed out.
+    expect(await verifySlackSession("xoxc-secret", "TTARGET", cookies, request, state)).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+    state.markBrowserBound("TTARGET");
+    expect(report.mock.calls.filter(([event]) => event === "browser_bound")).toEqual([
+      ["browser_bound", { team: "TTARGET" }],
+    ]);
+
+    await expect(
+      verifySlackSession("xoxc-other", "TOTHER", cookies, request, state),
+    ).resolves.toMatchObject({ teamId: "TOTHER" });
+  });
+});
+
 describe("Slack auth-session request pacing", () => {
   it("does not retry rejected pairs until the credential pair or workspace changes", async () => {
     const state = new SlackVerificationState();
@@ -113,5 +142,50 @@ it("reports only the presence of a replacement session cookie", async () => {
     Response.json(success, { headers: { "set-cookie": "d=secret-replacement; Secure" } }),
   );
   await verifySlackSession("token", "TTARGET", cookies, request, state);
-  expect(report.mock.calls).toEqual([["session_cookie_returned"]]);
+  expect(report.mock.calls).toEqual([["session_cookie_returned", { team: "TTARGET" }]]);
+});
+
+it("backs off one workspace without delaying another", async () => {
+  let time = 0;
+  const report = vi.fn();
+  const state = new SlackVerificationState(() => time, report);
+  const request = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const team = (init?.body as URLSearchParams).get("team_id");
+    return team === "TBROKEN"
+      ? Response.json({ ok: false, error: "two_factor_setup_required" })
+      : Response.json({ ...success, team_id: team });
+  });
+  for (let round = 0; round < 3; round++) {
+    await expect(
+      verifySlackSession("xoxc-broken", "TBROKEN", cookies.slice(0, 1), request, state),
+    ).rejects.toThrow("not successful");
+    // The same round still reaches the healthy workspace in the next tab.
+    expect(
+      await verifySlackSession("xoxc-fine", "TTARGET", cookies.slice(0, 1), request, state),
+    ).toMatchObject({ teamId: "TTARGET" });
+    time += 30_000;
+  }
+  expect(report).toHaveBeenCalledWith("provider_error", {
+    team: "TBROKEN",
+    code: "two_factor_setup_required",
+  });
+});
+
+it("reports why a pair was refused, by Slack's code and never by its text", async () => {
+  const report = vi.fn();
+  const state = new SlackVerificationState(Date.now, report);
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ ok: false, error: "invalid_auth" }))
+    .mockResolvedValueOnce(Response.json({ ok: false, error: "xoxc-leaked secret!" }));
+  expect(
+    await verifySlackSession("xoxc-a", "TTARGET", cookies.slice(0, 1), request, state),
+  ).toBeNull();
+  await expect(
+    verifySlackSession("xoxc-b", "TTARGET", cookies.slice(0, 1), request, state),
+  ).rejects.toThrow();
+  expect(report.mock.calls).toEqual([
+    ["provider_rejected", { team: "TTARGET", code: "invalid_auth" }],
+    ["provider_error", { team: "TTARGET", code: "unknown_error" }],
+  ]);
 });

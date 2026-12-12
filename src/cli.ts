@@ -28,6 +28,13 @@ import {
   installMacOSApp,
   resolveInstalledAppPath,
 } from "./macos/install.js";
+import { getAuthBrowserStatus } from "./platforms/core/auth/browser-resolver.js";
+import {
+  browserSetupFromDownload,
+  createBrowserSetupReporter,
+  describeBrowserSetup,
+} from "./platforms/core/auth/browser-setup.js";
+import { installManagedChromium } from "./platforms/core/auth/managed-browser.js";
 import { IntegrationAuthService } from "./platforms/core/auth/service.js";
 import {
   getIntegrationSummary,
@@ -134,6 +141,7 @@ Usage:
   cued daemon
   cued status
   cued doctor
+  cued browser status|install
   cued logs
   cued setup
   cued update status
@@ -461,6 +469,28 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "browser") {
+    switch (subcommand) {
+      case "status":
+        printJson(getAuthBrowserStatus());
+        return;
+      case "install": {
+        const report = createBrowserSetupReporter((progress) => {
+          process.stderr.write(`${describeBrowserSetup(progress)}\n`);
+        });
+        const browser = await installManagedChromium({
+          onProgress: (progress) => {
+            if (progress.stage !== "installed") report(browserSetupFromDownload(progress));
+          },
+        });
+        printJson(browser);
+        return;
+      }
+      default:
+        throw new Error("Usage: cued browser status | install");
+    }
+  }
+
   if (command === "update") {
     switch (subcommand) {
       case "status": {
@@ -741,7 +771,6 @@ async function main(): Promise<void> {
             printJson(
               await buildOnboardingSnapshot(db, {
                 refreshManagedIntegrations: refreshManaged,
-                refreshPermissions,
               }),
             );
             return;

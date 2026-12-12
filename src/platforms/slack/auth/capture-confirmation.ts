@@ -3,21 +3,28 @@ import {
   SlackHelperClient,
   SlackHelperError,
 } from "../helper/client.js";
-import type { SlackCaptureDiagnostic } from "./capture-diagnostics.js";
+import { type SlackCaptureReport, slackCaptureCode } from "./capture-diagnostics.js";
 import type { VerifiedSlackSession } from "./verify-session.js";
 
 type Probe = () => Promise<{ ok: boolean; team_id?: string; user_id?: string }>;
+
+const RETRY_AFTER_FAILURE_MS = 30_000;
+
 // Keep the browser open unless both the actual sync transport and a fresh
 // browser/provider recheck accept the same credentials.
+//
+// The wait after a failed attempt is per workspace. A sign-in window can hold several, and
+// they are tried in tab order: with one shared wait, a workspace that fails every time would
+// be retried first after each wait and no other workspace would ever get its turn.
 export class SlackCaptureConfirmation {
-  private nextProbeAt = 0;
+  private readonly nextProbeAt = new Map<string, number>();
   constructor(
-    private readonly report: (event: SlackCaptureDiagnostic) => void = () => {},
+    private readonly report: SlackCaptureReport = () => {},
     private readonly clock: () => number = Date.now,
   ) {}
 
-  ready(): boolean {
-    return this.clock() >= this.nextProbeAt;
+  ready(teamId: string): boolean {
+    return this.clock() >= (this.nextProbeAt.get(teamId) ?? 0);
   }
 
   async confirm(
@@ -34,41 +41,51 @@ export class SlackCaptureConfirmation {
       ).testAuth(),
     rejectPair: () => void = () => {},
   ): Promise<boolean> {
-    if (!this.ready()) return false;
+    const team = session.teamId;
+    if (!this.ready(team)) return false;
     try {
       const result = await probe();
       if (!result.ok || result.team_id !== session.teamId || result.user_id !== session.userId)
         throw new SlackHelperError("identity mismatch", { slackCode: "identity_mismatch" });
     } catch (error) {
-      this.report("helper_rejected");
+      const helperError = error instanceof SlackHelperError ? error : null;
+      this.report("helper_rejected", {
+        team,
+        code: slackCaptureCode(
+          helperError?.slackCode ?? helperError?.errorKind,
+          helperError ? "helper_error" : "helper_unavailable",
+        ),
+      });
       const rejected =
-        isSlackAuthInvalidationError(error) ||
-        (error instanceof SlackHelperError && error.slackCode === "identity_mismatch");
+        isSlackAuthInvalidationError(error) || helperError?.slackCode === "identity_mismatch";
       if (rejected) {
         try {
-          this.report((await recheck()) ? "node_recheck_accepted" : "node_recheck_rejected");
+          this.report((await recheck()) ? "node_recheck_accepted" : "node_recheck_rejected", {
+            team,
+          });
         } catch {
-          this.report("node_recheck_error");
+          this.report("node_recheck_error", { team });
         }
         rejectPair();
       }
-      this.nextProbeAt =
-        this.clock() +
-        Math.max(30_000, error instanceof SlackHelperError ? (error.retryAfterMs ?? 0) : 0);
+      this.nextProbeAt.set(
+        team,
+        this.clock() + Math.max(RETRY_AFTER_FAILURE_MS, helperError?.retryAfterMs ?? 0),
+      );
       return false;
     }
-    this.report("helper_accepted");
+    this.report("helper_accepted", { team });
     try {
       if (await recheck()) {
-        this.report("node_recheck_accepted");
-        this.report("confirmed");
+        this.report("node_recheck_accepted", { team });
+        this.report("confirmed", { team });
         return true;
       }
-      this.report("node_recheck_rejected");
+      this.report("node_recheck_rejected", { team });
     } catch {
-      this.report("node_recheck_error");
+      this.report("node_recheck_error", { team });
     }
-    this.nextProbeAt = this.clock() + 30_000;
+    this.nextProbeAt.set(team, this.clock() + RETRY_AFTER_FAILURE_MS);
     return false;
   }
 }

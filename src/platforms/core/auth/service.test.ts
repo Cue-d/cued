@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CuedDatabase } from "../../../db/database.js";
+import { openSqliteDatabase } from "../../../db/sqlite.js";
 import type { SlackHelperInspection } from "../../slack/helper/binary.js";
+import { reconcileAbandonedAuthSessions } from "../state/status.js";
 import { IntegrationAuthService } from "./service.js";
 
 const importSlackDesktopAuthMock = vi.hoisted(() => vi.fn());
@@ -36,6 +38,8 @@ vi.mock("../../slack/helper/binary.js", () => ({
 
 vi.mock("../../linkedin/auth/keychain-import.js", () => ({
   importLinkedInStoredAuth: importLinkedInStoredAuthMock,
+  importLinkedInStoredAuthAsync: async (...args: unknown[]) =>
+    importLinkedInStoredAuthMock(...args),
   validateLinkedInStoredAuth: validateLinkedInStoredAuthMock,
 }));
 
@@ -325,6 +329,166 @@ describe("IntegrationAuthService", () => {
     expect(startAuthSessionMock).not.toHaveBeenCalled();
     expect(db.listAuthSessions(10)).toHaveLength(1);
 
+    db.close();
+  });
+
+  it("records how a sign-in ended once a busy database frees up", async () => {
+    const db = createDb();
+    importSlackDesktopAuthMock.mockResolvedValue([]);
+    let finish: (result: { state: "cancelled"; errorSummary: string }) => void = () => undefined;
+    startAuthSessionMock.mockImplementationOnce(() => ({
+      child: { pid: process.pid } as ChildProcess,
+      completion: new Promise((resolve) => {
+        finish = resolve;
+      }),
+    }));
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    const stateChanges = vi.fn();
+    const activeAuthSessions = new Map<
+      string,
+      { child: ChildProcess; platform: "slack"; accountKey: string }
+    >();
+
+    const started = await new IntegrationAuthService(db).connectManaged(
+      "slack",
+      "pending-slack-new",
+      activeAuthSessions,
+      { onRuntimeStateChanged: stateChanges },
+    );
+    const sessionId = started.authSession?.id ?? "";
+
+    // A projection or ingest transaction holds the database when the window is closed.
+    const otherWriter = openSqliteDatabase(db.dbPath);
+    otherWriter.exec("BEGIN IMMEDIATE");
+    try {
+      finish({ state: "cancelled", errorSummary: "auth_window_closed" });
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      expect(db.getAuthSession(sessionId)?.state).toBe("in_progress");
+      expect(activeAuthSessions.size).toBe(1);
+    } finally {
+      otherWriter.exec("ROLLBACK");
+      otherWriter.close();
+    }
+
+    await vi.waitFor(() => expect(db.getAuthSession(sessionId)?.state).toBe("cancelled"), {
+      timeout: 5_000,
+    });
+    await vi.waitFor(() => expect(activeAuthSessions.size).toBe(0));
+    expect(db.getIntegrationState("slack", "pending-slack-new")).toMatchObject({
+      auth_state: "cancelled",
+      enabled: 0,
+    });
+    expect(stateChanges).toHaveBeenCalledTimes(1);
+    process.off("unhandledRejection", unhandled);
+    expect(unhandled).not.toHaveBeenCalled();
+
+    // The account can be connected again straight away.
+    const again = await new IntegrationAuthService(db).connectManaged(
+      "slack",
+      "pending-slack-next",
+      activeAuthSessions,
+    );
+    expect(again.authSession?.id).not.toBe(sessionId);
+    expect(again.authSession?.state).toBe("in_progress");
+
+    db.close();
+  });
+
+  it("keeps a sign-in whose worker has exited until its result is recorded", async () => {
+    const db = createDb();
+    importSlackDesktopAuthMock.mockResolvedValue([]);
+    let finish: (result: { state: "cancelled"; errorSummary: string }) => void = () => undefined;
+    startAuthSessionMock.mockImplementationOnce(() => ({
+      // No such process: the worker has exited and its result is still to be written.
+      child: { pid: 999_999_999 } as ChildProcess,
+      completion: new Promise((resolve) => {
+        finish = resolve;
+      }),
+    }));
+    const activeAuthSessions = new Map<
+      string,
+      { child: ChildProcess; platform: "slack"; accountKey: string }
+    >();
+    const started = await new IntegrationAuthService(db).connectManaged(
+      "slack",
+      "pending-slack-new",
+      activeAuthSessions,
+    );
+    const sessionId = started.authSession?.id ?? "";
+
+    // Listing integrations, or another connect, looks for abandoned sign-ins meanwhile.
+    expect(reconcileAbandonedAuthSessions(db)).toBe(0);
+    expect(db.getAuthSession(sessionId)?.state).toBe("in_progress");
+
+    finish({ state: "cancelled", errorSummary: "auth_window_closed" });
+    await vi.waitFor(() => expect(activeAuthSessions.size).toBe(0));
+    expect(db.getAuthSession(sessionId)).toMatchObject({
+      state: "cancelled",
+      error_summary: "auth_window_closed",
+    });
+
+    db.close();
+  });
+
+  it("launches one sign-in when the same connect is requested twice while the first is pending", async () => {
+    const db = createDb();
+    // Looking for reusable desktop auth takes a while; a second request arrives meanwhile.
+    let finishImport: (value: unknown[]) => void = () => undefined;
+    importSlackDesktopAuthMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishImport = resolve;
+        }),
+    );
+    const activeAuthSessions = new Map<
+      string,
+      { child: ChildProcess; platform: "slack"; accountKey: string }
+    >();
+
+    const first = new IntegrationAuthService(db).connectManaged(
+      "slack",
+      "pending-slack-new",
+      activeAuthSessions,
+    );
+    const second = new IntegrationAuthService(db).connectManaged(
+      "slack",
+      "pending-slack-new",
+      activeAuthSessions,
+    );
+    finishImport([]);
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    expect(startAuthSessionMock).toHaveBeenCalledTimes(1);
+    expect(importSlackDesktopAuthMock).toHaveBeenCalledTimes(1);
+    expect(secondResult.authSession?.id).toBe(firstResult.authSession?.id);
+    expect(db.listAuthSessions(10)).toHaveLength(1);
+
+    db.close();
+  });
+
+  it("successful reauthentication resumes a battery-delayed history page immediately", async () => {
+    const db = createDb();
+    upsertAuthenticatedSlack(db, "T_EXISTING", "Existing");
+    importSlackDesktopAuthMock.mockResolvedValue([]);
+    const runId = db.queueSyncRun({
+      platform: "slack",
+      accountKey: "T_EXISTING",
+      runType: "sync_resume",
+      trigger: "ingest_continue",
+      delayMs: 60_000,
+      details: { powerDeferred: true, originTrigger: "scheduler" },
+    });
+    const wakeIngest = vi.fn();
+    await new IntegrationAuthService(db).connectManaged("slack", "T_EXISTING", new Map(), {
+      wakeIngest,
+    });
+    const claimed = db.claimNextQueuedRun(["sync_resume"], "ingesting");
+    expect(claimed?.id).toBe(runId);
+    expect(JSON.parse(claimed?.details_json ?? "{}").originTrigger).toBe(
+      "integration_authenticated",
+    );
+    expect(wakeIngest).toHaveBeenCalledOnce();
     db.close();
   });
 

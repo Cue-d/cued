@@ -62,6 +62,25 @@ if [[ -d "$RESOURCES_PATH/helpers/signal-cli" && \
   exit 1
 fi
 
+# Sign-in windows use an installed browser, or a Chromium downloaded on demand from this pin.
+if ! cmp -s "$ROOT_DIR/scripts/packaging/chromium-runtime.json" \
+  "$RESOURCES_PATH/scripts/packaging/chromium-runtime.json"; then
+  echo "Bundled Chromium download manifest is missing or differs from release pins" >&2
+  exit 1
+fi
+
+if [[ -e "$RESOURCES_PATH/runtime/chromium" ]]; then
+  echo "Chromium must not be bundled: found $RESOURCES_PATH/runtime/chromium" >&2
+  exit 1
+fi
+
+bundled_browser="$(find "$APP_BUNDLE/Contents" \( -name 'Google Chrome for Testing*.app' \
+  -o -name 'Chromium*.app' -o -name 'chrome-mac*' -o -name 'ms-playwright' \) -print -quit)"
+if [[ -n "$bundled_browser" ]]; then
+  echo "Chromium must not be bundled: found $bundled_browser" >&2
+  exit 1
+fi
+
 for forbidden_path in \
   "$RUNTIME_PATH/scripts" \
   "$RUNTIME_PATH/src" \
@@ -97,6 +116,42 @@ done
 
 if find "$RUNTIME_PATH/dist" -type f \( -name '*.test.js' -o -name '*.js.map' \) | grep -q .; then
   echo "Bundled runtime contains test files or source maps under $RUNTIME_PATH/dist" >&2
+  exit 1
+fi
+
+# The runtime is bundled (scripts/bundle-cued-runtime.mjs): every process or thread entry
+# point must exist at the path code starts it from, and node_modules holds only the packages
+# that cannot be bundled.
+entry_points="$(CUED_RUNTIME_BUNDLER="$ROOT_DIR/scripts/bundle-cued-runtime.mjs" node --input-type=module -e '
+  // A file URL, so a checkout path containing "#" or "?" is not read as a fragment or query.
+  import { pathToFileURL } from "node:url";
+  const { RUNTIME_ENTRY_POINTS } = await import(pathToFileURL(process.env.CUED_RUNTIME_BUNDLER).href);
+  for (const entry of RUNTIME_ENTRY_POINTS) console.log(entry.replace(/\.ts$/, ".js"));
+')"
+if [[ -z "$entry_points" ]]; then
+  echo "Could not read the runtime entry points from scripts/bundle-cued-runtime.mjs" >&2
+  exit 1
+fi
+while IFS= read -r entry_point; do
+  if [[ ! -f "$RUNTIME_PATH/dist/$entry_point" ]]; then
+    echo "Bundled runtime is missing entry point dist/$entry_point" >&2
+    exit 1
+  fi
+done <<< "$entry_points"
+
+shipped_packages="$(cd "$RUNTIME_PATH/node_modules" && find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | sort | tr '\n' ' ')"
+if [[ "$shipped_packages" != "better-sqlite3-multiple-ciphers bindings file-uri-to-path playwright-core " ]]; then
+  echo "Unexpected packages in bundled node_modules: $shipped_packages" >&2
+  exit 1
+fi
+
+if [[ ! -f "$RUNTIME_PATH/node_modules/better-sqlite3-multiple-ciphers/build/Release/better_sqlite3.node" ]]; then
+  echo "Bundled runtime is missing the better-sqlite3 native addon" >&2
+  exit 1
+fi
+
+if find "$RUNTIME_PATH" \( -type l -o -name '*.d.ts' -o -name '*.map' -o -name '*.ts' \) | grep -q .; then
+  echo "Bundled runtime contains symlinks, TypeScript sources, declarations or source maps" >&2
   exit 1
 fi
 

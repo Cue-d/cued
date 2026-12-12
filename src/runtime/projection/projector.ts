@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type Database from "better-sqlite3-multiple-ciphers";
 import { eq, type SQL, sql } from "drizzle-orm";
 import type {
   CallPayload,
@@ -14,6 +15,11 @@ import type {
 } from "../../core/types/provider.js";
 import { normalizePhone, toE164 } from "../../core/utils/phone.js";
 import type { CuedDatabase, LocalDrizzleDatabase } from "../../db/database.js";
+import {
+  isHumanDisplayName,
+  nonEmpty,
+  refreshMessageNamesStatement,
+} from "../../db/message-names.js";
 import {
   contactHandles,
   contactSources,
@@ -31,6 +37,7 @@ import { canonicalizeWhatsAppPayload, projectWhatsAppIdentityAlias } from "./ide
 import {
   createProjectionCacheOverlay,
   type ProjectionCache,
+  ReadThroughLookup,
   type StoredProjectionCache,
 } from "./projection-cache.js";
 
@@ -57,9 +64,18 @@ type ProjectionMode = "realtime" | "deferred" | "rebuild";
 
 type ProjectionChangeSet = {
   dirtyContactIds: Set<string>;
+  /** Conversations whose names or participants an event may have changed. */
   dirtyConversationIds: Set<string>;
   dirtyConversationSummaryIds: Set<string>;
   dirtyMessageIds: Set<string>;
+  /**
+   * Each dirty conversation's name fingerprint (see conversationNameFingerprint) from before
+   * the first event in the batch touched it. A conversation that ends the batch with the same
+   * fingerprint changed nothing its messages carry, however many events observed it.
+   */
+  conversationNameSnapshots: Map<string, string | null>;
+  /** Conversations every message of which must have its names refreshed and be re-indexed. */
+  sweepConversationIds: Set<string>;
   touchedAttachments: boolean;
   touchedReactions: boolean;
 };
@@ -363,38 +379,6 @@ function mergeAliasedTextField(
   return normalizeText(incomingValue);
 }
 
-function nonEmptySql(value: SQL): SQL {
-  return sql`NULLIF(TRIM(${value}), '')`;
-}
-
-function isRawIdentifierDisplayNameSql(value: SQL): SQL {
-  return sql`(
-    ${nonEmptySql(value)} IS NOT NULL
-    AND (
-      (
-        (TRIM(${value}) GLOB '+[0-9]*' OR TRIM(${value}) GLOB '[0-9]*')
-        AND TRIM(${value}) NOT GLOB '*[A-Za-z]*'
-      )
-      OR LOWER(TRIM(${value})) LIKE '%@%'
-      OR LOWER(TRIM(${value})) LIKE 'contacts:%'
-      OR LOWER(TRIM(${value})) LIKE 'imessage:%'
-      OR LOWER(TRIM(${value})) LIKE 'signal:%'
-      OR LOWER(TRIM(${value})) LIKE 'whatsapp:%'
-      OR LOWER(TRIM(${value})) LIKE 'linkedin:%'
-      OR LOWER(TRIM(${value})) LIKE 'slack:%'
-      OR LOWER(TRIM(${value})) LIKE 'urn:li:%'
-      OR (
-        LENGTH(TRIM(${value})) = 36
-        AND TRIM(${value}) GLOB '[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]'
-      )
-    )
-  )`;
-}
-
-function isHumanDisplayNameSql(value: SQL): SQL {
-  return sql`(${nonEmptySql(value)} IS NOT NULL AND NOT ${isRawIdentifierDisplayNameSql(value)})`;
-}
-
 function normalizeInteger(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) {
     return Math.trunc(value);
@@ -589,95 +573,111 @@ function sqlValueList(values: readonly (string | number)[]) {
   );
 }
 
-function createProjectionCache(): StoredProjectionCache {
+/** Every way to cut `key` at its colons into `parts` pieces, as the map keys were joined. */
+function colonSplits(key: string, parts: number): string[][] {
+  if (parts === 1) {
+    return [[key]];
+  }
+  const splits: string[][] = [];
+  for (let index = key.indexOf(":"); index >= 0; index = key.indexOf(":", index + 1)) {
+    for (const rest of colonSplits(key.slice(index + 1), parts - 1)) {
+      splits.push([key.slice(0, index), ...rest]);
+    }
+  }
+  return splits;
+}
+
+/**
+ * Looks up a key that joins `parts` columns with colons. A colon inside a column makes the
+ * split ambiguous, so every split is tried and, as in a map filled from a table scan, the
+ * last row wins.
+ */
+function lookupJoinedKey(statement: Database.Statement, key: string, parts: number) {
+  let best: { row: number; value: string } | undefined;
+  for (const split of colonSplits(key, parts)) {
+    const found = statement.get(...split) as { row: number; value: string } | undefined;
+    if (found && (!best || found.row > best.row)) {
+      best = found;
+    }
+  }
+  return best?.value;
+}
+
+function loadContactMergeAliases(db: CuedDatabase): Map<string, string> {
+  const aliases = new Map<string, string>();
+  for (const row of db.listContactMergeAliases()) {
+    aliases.set(row.contact_id, row.canonical_contact_id);
+  }
+  return aliases;
+}
+
+/**
+ * The cache is filled on demand (see ReadThroughLookup): loading it whole cost the first
+ * projection after startup seconds on the daemon's thread. Only the merge aliases, a short
+ * list every lookup resolves through, are loaded up front.
+ */
+function createProjectionCache(db: CuedDatabase): StoredProjectionCache {
+  const contactMergeAliasMap = loadContactMergeAliases(db);
+  for (const row of db
+    .orm()
+    .all<{ former_contact_id: string; canonical_contact_id: string }>(
+      sql`SELECT former_contact_id, canonical_contact_id FROM provider_identity_aliases WHERE former_contact_id IS NOT NULL AND canonical_contact_id IS NOT NULL AND former_contact_id != canonical_contact_id`,
+    )) {
+    contactMergeAliasMap.set(row.former_contact_id, row.canonical_contact_id);
+  }
+  const statements = db.projectionCacheStatements();
+  const canonical = (contactId: string | undefined) =>
+    contactId === undefined
+      ? undefined
+      : (resolveCanonicalContactId({ contactMergeAliasMap }, contactId) ?? contactId);
+  const name = (statement: Database.Statement, id: string) =>
+    (statement.get(id) as { value: string | null } | undefined)?.value;
   return {
-    initialized: false,
-    contactMergeAliasMap: new Map<string, string>(),
+    contactMergeAliasMap,
+    sourceContactMap: new ReadThroughLookup((key) =>
+      canonical(lookupJoinedKey(statements.contactSource, key, 3)),
+    ),
+    deterministicHandleMap: new ReadThroughLookup((key) =>
+      canonical(lookupJoinedKey(statements.deterministicHandle, key, 2)),
+    ),
+    conversationMap: new ReadThroughLookup((key) =>
+      lookupJoinedKey(statements.conversation, key, 3),
+    ),
+    contactNameMap: new ReadThroughLookup((id) => name(statements.contactName, id)),
+    conversationNameMap: new ReadThroughLookup((id) => name(statements.conversationName, id)),
+  };
+}
+
+function getProjectionCache(db: CuedDatabase): StoredProjectionCache {
+  let cache = projectionCaches.get(db);
+  if (!cache) {
+    cache = createProjectionCache(db);
+    projectionCaches.set(db, cache);
+  }
+  return cache;
+}
+
+/** A rebuild starts from empty tables, so its cache starts empty and never reads them. */
+function resetProjectionCache(db: CuedDatabase): StoredProjectionCache {
+  const cache: StoredProjectionCache = {
+    contactMergeAliasMap: loadContactMergeAliases(db),
     sourceContactMap: new Map<string, string>(),
     deterministicHandleMap: new Map<string, string>(),
     conversationMap: new Map<string, string>(),
     contactNameMap: new Map<string, string | null>(),
     conversationNameMap: new Map<string, string | null>(),
   };
-}
-
-function hydrateProjectionCache(db: CuedDatabase, cache: StoredProjectionCache): void {
-  cache.contactMergeAliasMap.clear();
-  cache.sourceContactMap.clear();
-  cache.deterministicHandleMap.clear();
-  cache.conversationMap.clear();
-  cache.contactNameMap.clear();
-  cache.conversationNameMap.clear();
-
-  for (const row of db.listContactMergeAliases()) {
-    cache.contactMergeAliasMap.set(row.contact_id, row.canonical_contact_id);
-  }
-
-  for (const row of db
-    .orm()
-    .all<{ former_contact_id: string; canonical_contact_id: string }>(
-      sql`SELECT former_contact_id, canonical_contact_id FROM provider_identity_aliases WHERE former_contact_id IS NOT NULL AND canonical_contact_id IS NOT NULL AND former_contact_id != canonical_contact_id`,
-    )) {
-    cache.contactMergeAliasMap.set(row.former_contact_id, row.canonical_contact_id);
-  }
-
-  for (const row of db.listProjectedContactSourceMap()) {
-    const canonicalContactId = resolveCanonicalContactId(cache, row.contact_id) ?? row.contact_id;
-    cache.sourceContactMap.set(
-      `${row.platform}:${row.account_key}:${row.source_entity_key}`,
-      canonicalContactId,
-    );
-  }
-
-  for (const row of db.listDeterministicContactHandles()) {
-    const canonicalContactId = resolveCanonicalContactId(cache, row.contact_id) ?? row.contact_id;
-    cache.deterministicHandleMap.set(
-      `${row.handle_type}:${row.normalized_value}`,
-      canonicalContactId,
-    );
-  }
-
-  for (const row of db.listConversationMap()) {
-    cache.conversationMap.set(
-      `${row.platform}:${row.account_key}:${row.source_conversation_key}`,
-      row.conversation_id,
-    );
-  }
-
-  for (const row of db.listContactNames()) {
-    cache.contactNameMap.set(row.contact_id, row.name);
-  }
-
-  for (const row of db.listConversationNames()) {
-    cache.conversationNameMap.set(row.conversation_id, row.name);
-  }
-
-  cache.initialized = true;
-}
-
-function getProjectionCache(db: CuedDatabase): StoredProjectionCache {
-  const existing = projectionCaches.get(db);
-  if (existing) {
-    if (!existing.initialized) {
-      hydrateProjectionCache(db, existing);
-    }
-    return existing;
-  }
-
-  const created = createProjectionCache();
-  hydrateProjectionCache(db, created);
-  projectionCaches.set(db, created);
-  return created;
-}
-
-function resetProjectionCache(db: CuedDatabase): StoredProjectionCache {
-  const cache = createProjectionCache();
-  for (const row of db.listContactMergeAliases()) {
-    cache.contactMergeAliasMap.set(row.contact_id, row.canonical_contact_id);
-  }
-  cache.initialized = true;
   projectionCaches.set(db, cache);
   return cache;
+}
+
+/** After a rolled-back event: what it read may include rows the rollback removed. */
+function forgetLoadedEntries(cache: StoredProjectionCache): void {
+  for (const lookup of Object.values(cache)) {
+    if (lookup instanceof ReadThroughLookup) {
+      lookup.forgetLoaded();
+    }
+  }
 }
 
 function describeRawEventContext(event: RawEventNormalizationContext): string {
@@ -720,6 +720,8 @@ function createProjectionChangeSet(): ProjectionChangeSet {
     dirtyConversationIds: new Set<string>(),
     dirtyConversationSummaryIds: new Set<string>(),
     dirtyMessageIds: new Set<string>(),
+    conversationNameSnapshots: new Map<string, string | null>(),
+    sweepConversationIds: new Set<string>(),
     touchedAttachments: false,
     touchedReactions: false,
   };
@@ -737,6 +739,15 @@ function mergeProjectionChangeSet(target: ProjectionChangeSet, source: Projectio
   }
   for (const id of source.dirtyMessageIds) {
     target.dirtyMessageIds.add(id);
+  }
+  for (const [id, snapshot] of source.conversationNameSnapshots) {
+    // The first snapshot is the state before the batch; later ones are mid-batch.
+    if (!target.conversationNameSnapshots.has(id)) {
+      target.conversationNameSnapshots.set(id, snapshot);
+    }
+  }
+  for (const id of source.sweepConversationIds) {
+    target.sweepConversationIds.add(id);
   }
   target.touchedAttachments ||= source.touchedAttachments;
   target.touchedReactions ||= source.touchedReactions;
@@ -781,7 +792,7 @@ function syncContactNameCache(
 }
 
 function resolveCanonicalContactId(
-  cache: ProjectionCache,
+  cache: Pick<ProjectionCache, "contactMergeAliasMap">,
   contactId: string | null,
 ): string | null {
   if (!contactId) {
@@ -1044,6 +1055,7 @@ function clearProjectedState(conn: LocalDbExecutor): void {
   conn.run(sql.raw("DELETE FROM provider_identity_aliases"));
   conn.run(sql.raw("DELETE FROM messages_fts"));
   conn.run(sql.raw("DELETE FROM message_fts_index_queue"));
+  conn.run(sql.raw("DELETE FROM message_fts_conversation_queue"));
   conn.delete(timelineEvents).run();
   conn.delete(messageAttachments).run();
   conn.delete(messageReactions).run();
@@ -1270,6 +1282,7 @@ function projectConversationObservation(
     payload.sourceConversationKey,
     event.observed_at,
   );
+  snapshotConversationNames(conn, changes, conversationId);
 
   const conversationSet: {
     updatedAt: number;
@@ -1279,6 +1292,7 @@ function projectConversationObservation(
     removalReason?: string | null;
     service?: string | null;
     name?: string | null;
+    nameIsDerived?: number;
     topic?: string | null;
     unreadCount?: number;
   } = {
@@ -1296,6 +1310,7 @@ function projectConversationObservation(
   }
   if (payload.displayName !== undefined) {
     conversationSet.name = normalizeText(payload.displayName);
+    conversationSet.nameIsDerived = 0;
   }
   if (payload.topic !== undefined) {
     conversationSet.topic = normalizeText(payload.topic);
@@ -1664,6 +1679,7 @@ function projectParticipantEvent(
     payload.sourceConversationKey,
     event.observed_at,
   );
+  snapshotConversationNames(conn, changes, conversationId);
   const contactId = resolveOrEnsureContact(
     conn,
     cache,
@@ -1810,7 +1826,7 @@ function projectTimelineEvent(
     })
     .run();
 
-  changes.dirtyConversationIds.add(conversationId);
+  // Timeline entries carry no names a message shows; only the conversation's summary moves.
   changes.dirtyConversationSummaryIds.add(conversationId);
 }
 
@@ -1916,7 +1932,7 @@ function projectCallEvent(
     })
     .run();
 
-  changes.dirtyConversationIds.add(conversationId);
+  // Timeline entries carry no names a message shows; only the conversation's summary moves.
   changes.dirtyConversationSummaryIds.add(conversationId);
 }
 
@@ -1949,7 +1965,6 @@ function projectCallDeleteEvent(
       ${direction ? sql`AND call_direction = ${direction}` : sql``}
   `);
 
-  changes.dirtyConversationIds.add(conversationId);
   changes.dirtyConversationSummaryIds.add(conversationId);
 }
 
@@ -2034,15 +2049,10 @@ function refreshConversationSummariesForIds(
   }
 }
 
+// Messages are not updated here: every conversation the contact appears in is swept instead
+// (see expandDirtyConversationIds), which re-derives the names its messages carry.
 function refreshContactFanoutForIds(conn: LocalDbExecutor, contactIds: Set<string>): void {
   for (const chunk of chunkArray([...contactIds], SQL_CHUNK_SIZE)) {
-    conn.run(sql`
-      UPDATE messages
-      SET sender_name = (
-        SELECT name FROM contacts WHERE id = messages.sender_contact_id
-      )
-      WHERE sender_contact_id IN (${sqlValueList(chunk)})
-    `);
     conn.run(sql`
       UPDATE conversation_participants
       SET participant_name = (
@@ -2072,14 +2082,132 @@ function expandDirtyConversationIds(conn: LocalDbExecutor, changes: ProjectionCh
     return;
   }
 
+  // A contact's name is on its participant rows and on the messages it sent, which can be in
+  // conversations it is no longer a participant of.
   for (const chunk of chunkArray([...changes.dirtyContactIds], SQL_CHUNK_SIZE)) {
     const rows = conn.all<{ conversation_id: string }>(sql`
-      SELECT DISTINCT conversation_id
+      SELECT conversation_id
       FROM conversation_participants
       WHERE contact_id IN (${sqlValueList(chunk)})
+      UNION
+      SELECT conversation_id
+      FROM messages
+      WHERE sender_contact_id IN (${sqlValueList(chunk)})
     `);
     for (const row of rows) {
       changes.dirtyConversationIds.add(row.conversation_id);
+      changes.sweepConversationIds.add(row.conversation_id);
+    }
+  }
+}
+
+/**
+ * Everything about a conversation that the names on its messages, and their search
+ * documents, are derived from: its name and type, its participants and their names, and the
+ * participant list search indexes. Null for a conversation that does not exist yet.
+ */
+function conversationNameFingerprint(conn: LocalDbExecutor, conversationId: string): string | null {
+  const row = conn.get<{ fingerprint: string | null }>(sql`
+    SELECT json_array(
+      c.name,
+      c.type,
+      c.participant_names,
+      (
+        SELECT json_group_array(json_array(
+          cp.contact_id, cp.source_participant_key, cp.participant_name, cp.is_self, cp.is_active
+        ))
+        FROM (
+          SELECT *
+          FROM conversation_participants
+          WHERE conversation_id = c.id
+          ORDER BY contact_id, source_participant_key
+        ) cp
+      )
+    ) AS fingerprint
+    FROM conversations c
+    WHERE c.id = ${conversationId}
+  `);
+  return row?.fingerprint ?? null;
+}
+
+const [REFRESH_NAMES_BEFORE_SCOPE, REFRESH_NAMES_AFTER_SCOPE] = refreshMessageNamesStatement(
+  "\u0000scope\u0000",
+).split("\u0000scope\u0000") as [string, string];
+
+/** See refreshMessageNamesStatement; `scope` selects the messages to refresh. */
+function refreshMessageNames(conn: LocalDbExecutor, scope: SQL): void {
+  conn.all(
+    sql`${sql.raw(REFRESH_NAMES_BEFORE_SCOPE)}${scope}${sql.raw(REFRESH_NAMES_AFTER_SCOPE)}`,
+  );
+}
+
+function snapshotConversationNames(
+  conn: LocalDbExecutor,
+  changes: ProjectionChangeSet,
+  conversationId: string,
+): void {
+  changes.dirtyConversationIds.add(conversationId);
+  if (!changes.conversationNameSnapshots.has(conversationId)) {
+    changes.conversationNameSnapshots.set(
+      conversationId,
+      conversationNameFingerprint(conn, conversationId),
+    );
+  }
+}
+
+/** Conversations up to this size are swept inside the projection transaction. */
+const INLINE_SWEEP_MAX_MESSAGES = 500;
+
+/**
+ * Refreshes the names on every message of the conversations to sweep and re-indexes them.
+ * A large conversation is handed to the search-index drain instead, which does the same work
+ * a slice at a time: rewriting a hundred thousand messages here would hold the write lock,
+ * and on an inline projection the daemon's thread, for seconds.
+ */
+function sweepConversations(conn: LocalDbExecutor, changes: ProjectionChangeSet): void {
+  const timestamp = Date.now();
+  for (const chunk of chunkArray([...changes.sweepConversationIds], SQL_CHUNK_SIZE)) {
+    // Counted only as far as the threshold: counting a huge conversation is itself slow.
+    const sizes = chunk.map((conversationId) => ({
+      conversation_id: conversationId,
+      messages:
+        conn.get<{ messages: number }>(sql`
+          SELECT COUNT(*) AS messages
+          FROM (
+            SELECT 1 FROM messages
+            WHERE conversation_id = ${conversationId}
+            LIMIT ${INLINE_SWEEP_MAX_MESSAGES + 1}
+          )
+        `)?.messages ?? 0,
+    }));
+    const inline = sizes
+      .filter((row) => row.messages <= INLINE_SWEEP_MAX_MESSAGES)
+      .map((row) => row.conversation_id);
+    for (const row of sizes) {
+      if (row.messages === 0) {
+        continue;
+      }
+      if (row.messages > INLINE_SWEEP_MAX_MESSAGES) {
+        conn.run(sql`
+          INSERT INTO message_fts_conversation_queue (
+            conversation_id, reason, after_sent_at, after_rowid, queued_at, updated_at
+          )
+          VALUES (${row.conversation_id}, 'projection', NULL, NULL, ${timestamp}, ${timestamp})
+          ON CONFLICT(conversation_id) DO UPDATE SET
+            after_sent_at = NULL,
+            after_rowid = NULL,
+            updated_at = excluded.updated_at
+        `);
+      }
+    }
+    for (const inlineChunk of chunkArray(inline, SQL_CHUNK_SIZE)) {
+      refreshMessageNames(conn, sql`conversation_id IN (${sqlValueList(inlineChunk)})`);
+      const rows = conn.all<{ id: string }>(sql`
+        SELECT id FROM messages WHERE conversation_id IN (${sqlValueList(inlineChunk)})
+      `);
+      for (const row of rows) {
+        changes.dirtyMessageIds.add(row.id);
+      }
     }
   }
 }
@@ -2091,7 +2219,7 @@ function refreshParticipantNamesForIds(conn: LocalDbExecutor, conversationIds: S
       SET participant_name = (
         WITH resolved AS (
           SELECT
-            ${nonEmptySql(sql`(SELECT name FROM contacts WHERE id = conversation_participants.contact_id)`)} AS contact_name,
+            ${sql.raw(nonEmpty("(SELECT name FROM contacts WHERE id = conversation_participants.contact_id)"))} AS contact_name,
             CASE
               WHEN conversation_participants.is_self = 0
                 AND (
@@ -2106,15 +2234,15 @@ function refreshParticipantNamesForIds(conn: LocalDbExecutor, conversationIds: S
                     AND cp2.is_active = 1
                     AND cp2.is_self = 0
                 ) = 1
-              THEN ${nonEmptySql(sql`(SELECT name FROM conversations WHERE id = conversation_participants.conversation_id)`)}
+              THEN ${sql.raw(nonEmpty("(SELECT name FROM conversations WHERE id = conversation_participants.conversation_id AND name_is_derived = 0)"))}
               ELSE NULL
             END AS dm_name,
-            ${nonEmptySql(sql`conversation_participants.participant_name`)} AS current_name
+            ${sql.raw(nonEmpty("conversation_participants.participant_name"))} AS current_name
         )
         SELECT CASE
-          WHEN ${isHumanDisplayNameSql(sql`contact_name`)} THEN contact_name
-          WHEN ${isHumanDisplayNameSql(sql`dm_name`)} THEN dm_name
-          WHEN ${isHumanDisplayNameSql(sql`current_name`)} THEN current_name
+          WHEN ${sql.raw(isHumanDisplayName("contact_name"))} THEN contact_name
+          WHEN ${sql.raw(isHumanDisplayName("dm_name"))} THEN dm_name
+          WHEN ${sql.raw(isHumanDisplayName("current_name"))} THEN current_name
           ELSE COALESCE(contact_name, current_name)
         END
         FROM resolved
@@ -2136,69 +2264,19 @@ function refreshParticipantNamesForIds(conn: LocalDbExecutor, conversationIds: S
   }
 }
 
-function refreshMessageSenderNamesForIds(
-  conn: LocalDbExecutor,
-  conversationIds: Set<string>,
-): void {
-  for (const chunk of chunkArray([...conversationIds], SQL_CHUNK_SIZE)) {
-    conn.run(sql`
-      UPDATE messages
-      SET sender_name = (
-        WITH resolved AS (
-          SELECT
-            ${nonEmptySql(sql`(SELECT name FROM contacts WHERE id = messages.sender_contact_id)`)} AS contact_name,
-            ${nonEmptySql(sql`
-              (
-                SELECT cp.participant_name
-                FROM conversation_participants cp
-                WHERE cp.conversation_id = messages.conversation_id
-                  AND cp.contact_id = messages.sender_contact_id
-                  AND cp.is_active = 1
-                ORDER BY cp.updated_at DESC
-                LIMIT 1
-              )
-            `)} AS participant_name,
-            CASE
-              WHEN messages.is_from_me = 0
-                AND (
-                  SELECT type
-                  FROM conversations
-                  WHERE id = messages.conversation_id
-                ) = 'dm'
-                AND (
-                  SELECT COUNT(*)
-                  FROM conversation_participants cp2
-                  WHERE cp2.conversation_id = messages.conversation_id
-                    AND cp2.is_active = 1
-                    AND cp2.is_self = 0
-                ) = 1
-              THEN ${nonEmptySql(sql`(SELECT name FROM conversations WHERE id = messages.conversation_id)`)}
-              ELSE NULL
-            END AS dm_name,
-            ${nonEmptySql(sql`messages.sender_name`)} AS current_name
-        )
-        SELECT CASE
-          WHEN ${isHumanDisplayNameSql(sql`contact_name`)} THEN contact_name
-          WHEN ${isHumanDisplayNameSql(sql`participant_name`)} THEN participant_name
-          WHEN ${isHumanDisplayNameSql(sql`dm_name`)} THEN dm_name
-          WHEN ${isHumanDisplayNameSql(sql`current_name`)} THEN current_name
-          ELSE COALESCE(contact_name, participant_name, current_name)
-        END
-        FROM resolved
-      )
-      WHERE conversation_id IN (${sqlValueList(chunk)})
-    `);
-  }
-}
-
+/**
+ * Names a one-to-one conversation after its participants while it has no name of its own (or
+ * only a raw handle), and keeps that name following them; a name the platform supplied stays.
+ */
 function refreshConversationNamesForIds(conn: LocalDbExecutor, conversationIds: Set<string>): void {
   for (const chunk of chunkArray([...conversationIds], SQL_CHUNK_SIZE)) {
     conn.run(sql`
       UPDATE conversations
-      SET name = participant_names
+      SET name = participant_names, name_is_derived = 1
       WHERE id IN (${sqlValueList(chunk)})
         AND (
-          name IS NULL
+          (name_is_derived = 1 AND name IS NOT participant_names)
+          OR name IS NULL
           OR name = ''
           OR name = source_conversation_key
           OR name GLOB '+*'
@@ -2209,49 +2287,6 @@ function refreshConversationNamesForIds(conn: LocalDbExecutor, conversationIds: 
         AND participant_names IS NOT NULL
         AND participant_names <> ''
     `);
-  }
-}
-
-function refreshMessageConversationNamesForIds(
-  conn: LocalDbExecutor,
-  conversationIds: Set<string>,
-): void {
-  for (const chunk of chunkArray([...conversationIds], SQL_CHUNK_SIZE)) {
-    conn.run(sql`
-      UPDATE messages
-      SET conversation_name = (
-        SELECT name FROM conversations WHERE id = messages.conversation_id
-      )
-      WHERE conversation_id IN (${sqlValueList(chunk)})
-    `);
-  }
-}
-
-function expandDirtyMessageIds(conn: LocalDbExecutor, changes: ProjectionChangeSet): void {
-  if (changes.dirtyConversationIds.size > 0) {
-    for (const chunk of chunkArray([...changes.dirtyConversationIds], SQL_CHUNK_SIZE)) {
-      const rows = conn.all<{ id: string }>(sql`
-        SELECT id
-        FROM messages
-        WHERE conversation_id IN (${sqlValueList(chunk)})
-      `);
-      for (const row of rows) {
-        changes.dirtyMessageIds.add(row.id);
-      }
-    }
-  }
-
-  if (changes.dirtyContactIds.size > 0) {
-    for (const chunk of chunkArray([...changes.dirtyContactIds], SQL_CHUNK_SIZE)) {
-      const rows = conn.all<{ id: string }>(sql`
-        SELECT id
-        FROM messages
-        WHERE sender_contact_id IN (${sqlValueList(chunk)})
-      `);
-      for (const row of rows) {
-        changes.dirtyMessageIds.add(row.id);
-      }
-    }
   }
 }
 
@@ -2288,9 +2323,6 @@ function finalizeDeferredProjection(
   conn: LocalDbExecutor,
   cache: ProjectionCache,
   changes: ProjectionChangeSet,
-  options?: {
-    initialProjection?: boolean;
-  },
 ): void {
   if (changes.dirtyContactIds.size > 0) {
     refreshContactFanoutForIds(conn, changes.dirtyContactIds);
@@ -2302,20 +2334,31 @@ function finalizeDeferredProjection(
     refreshParticipantNamesForIds(conn, changes.dirtyConversationIds);
     refreshConversationNamesForIds(conn, changes.dirtyConversationIds);
     syncConversationNameCache(conn, cache, changes.dirtyConversationIds);
-    refreshMessageSenderNamesForIds(conn, changes.dirtyConversationIds);
-    refreshMessageConversationNamesForIds(conn, changes.dirtyConversationIds);
     for (const conversationId of changes.dirtyConversationIds) {
       changes.dirtyConversationSummaryIds.add(conversationId);
+      // Events re-observe conversations all the time; only a real change reaches messages.
+      if (
+        !changes.sweepConversationIds.has(conversationId) &&
+        changes.conversationNameSnapshots.get(conversationId) !==
+          conversationNameFingerprint(conn, conversationId)
+      ) {
+        changes.sweepConversationIds.add(conversationId);
+      }
     }
+  }
+
+  // Messages projected in this batch took their names from the cache as it was mid-batch.
+  for (const chunk of chunkArray([...changes.dirtyMessageIds], SQL_CHUNK_SIZE)) {
+    refreshMessageNames(conn, sql`id IN (${sqlValueList(chunk)})`);
+  }
+  if (changes.sweepConversationIds.size > 0) {
+    sweepConversations(conn, changes);
   }
 
   if (changes.dirtyConversationSummaryIds.size > 0) {
     refreshConversationSummariesForIds(conn, changes.dirtyConversationSummaryIds);
   }
 
-  if (!options?.initialProjection) {
-    expandDirtyMessageIds(conn, changes);
-  }
   if (changes.dirtyMessageIds.size > 0) {
     if (changes.touchedAttachments) {
       refreshAttachmentCountsForIds(conn, changes.dirtyMessageIds);
@@ -2356,7 +2399,6 @@ function projectEventBatch(
     rawEvents: RawEventRow[];
     projectionWatermark: number | null;
     lastRebuildAt?: number | null;
-    initialProjection?: boolean;
     resetCache?: boolean;
     clearState?: boolean;
   },
@@ -2412,68 +2454,74 @@ function projectEventBatch(
   const projectionFailures: Array<{ event: RawEventRow; error: unknown }> = [];
 
   try {
-    db.orm().transaction((tx) => {
-      const projectedAt = Date.now();
-      if (input.clearState) {
-        clearProjectedState(tx);
-      }
-
-      for (const shapedEvent of shapedEvents) {
-        const eventOverlay = createProjectionCacheOverlay(cache);
-        const eventCache = eventOverlay.cache;
-        const eventChanges = createProjectionChangeSet();
-        tx.run(sql.raw(`SAVEPOINT projection_event_${shapedEvent.rawEvent.rowid}`));
-        try {
-          if (shapedEvent.entity_kind === "contact" && shapedEvent.event_kind === "aliased") {
-            projectWhatsAppIdentityAlias(tx, eventCache, eventChanges, shapedEvent);
-          } else {
-            shapedEvent.payload_json = canonicalizeWhatsAppPayload(
-              tx,
-              shapedEvent.platform,
-              shapedEvent.account_key,
-              shapedEvent.payload_json,
-            );
-            if (shapedEvent.entity_kind === "contact") {
-              projectContactObservation(tx, eventCache, eventChanges, shapedEvent);
-            } else if (shapedEvent.entity_kind === "conversation") {
-              projectConversationObservation(tx, eventCache, eventChanges, shapedEvent);
-            } else if (shapedEvent.entity_kind === "call") {
-              if (shapedEvent.event_kind === "deleted") {
-                projectCallDeleteEvent(tx, eventCache, eventChanges, shapedEvent);
-              } else {
-                projectCallEvent(tx, eventCache, eventChanges, shapedEvent);
-              }
-            } else if (shapedEvent.entity_kind === "message") {
-              projectMessageEvent(tx, eventCache, eventChanges, shapedEvent);
-            } else if (shapedEvent.entity_kind === "reaction") {
-              projectReactionEvent(tx, eventCache, eventChanges, shapedEvent);
-            } else if (shapedEvent.entity_kind === "participant") {
-              projectParticipantEvent(tx, eventCache, eventChanges, shapedEvent);
-            } else if (shapedEvent.entity_kind === "timeline_event") {
-              projectTimelineEvent(tx, eventCache, eventChanges, shapedEvent);
-            }
-          }
-          tx.run(sql.raw(`RELEASE projection_event_${shapedEvent.rawEvent.rowid}`));
-          eventOverlay.commit();
-          mergeProjectionChangeSet(changes, eventChanges);
-        } catch (error) {
-          tx.run(sql.raw(`ROLLBACK TO projection_event_${shapedEvent.rawEvent.rowid}`));
-          tx.run(sql.raw(`RELEASE projection_event_${shapedEvent.rawEvent.rowid}`));
-          projectionFailures.push({ event: shapedEvent.rawEvent, error });
+    // Take the write lock up front. A deferred transaction reads first and upgrades on its
+    // first write, and SQLite refuses that upgrade outright ("database is locked", no busy
+    // wait) if any other connection committed in between, which failed whole projection runs
+    // whenever the daemon wrote a heartbeat or a sync checkpoint at the wrong moment.
+    db.orm().transaction(
+      (tx) => {
+        const projectedAt = Date.now();
+        if (input.clearState) {
+          clearProjectedState(tx);
         }
-      }
 
-      finalizeDeferredProjection(tx, cache, changes, {
-        initialProjection: input.initialProjection,
-      });
-      if (input.projectionWatermark != null) {
-        upsertProjectionState(tx, {
-          projectionWatermark: input.projectionWatermark,
-          lastProjectedAt: projectedAt,
-          lastRebuildAt: input.lastRebuildAt,
-        });
-      }
-    });
+        for (const shapedEvent of shapedEvents) {
+          const eventOverlay = createProjectionCacheOverlay(cache);
+          const eventCache = eventOverlay.cache;
+          const eventChanges = createProjectionChangeSet();
+          tx.run(sql.raw(`SAVEPOINT projection_event_${shapedEvent.rawEvent.rowid}`));
+          try {
+            if (shapedEvent.entity_kind === "contact" && shapedEvent.event_kind === "aliased") {
+              projectWhatsAppIdentityAlias(tx, eventCache, eventChanges, shapedEvent);
+            } else {
+              shapedEvent.payload_json = canonicalizeWhatsAppPayload(
+                tx,
+                shapedEvent.platform,
+                shapedEvent.account_key,
+                shapedEvent.payload_json,
+              );
+              if (shapedEvent.entity_kind === "contact") {
+                projectContactObservation(tx, eventCache, eventChanges, shapedEvent);
+              } else if (shapedEvent.entity_kind === "conversation") {
+                projectConversationObservation(tx, eventCache, eventChanges, shapedEvent);
+              } else if (shapedEvent.entity_kind === "call") {
+                if (shapedEvent.event_kind === "deleted") {
+                  projectCallDeleteEvent(tx, eventCache, eventChanges, shapedEvent);
+                } else {
+                  projectCallEvent(tx, eventCache, eventChanges, shapedEvent);
+                }
+              } else if (shapedEvent.entity_kind === "message") {
+                projectMessageEvent(tx, eventCache, eventChanges, shapedEvent);
+              } else if (shapedEvent.entity_kind === "reaction") {
+                projectReactionEvent(tx, eventCache, eventChanges, shapedEvent);
+              } else if (shapedEvent.entity_kind === "participant") {
+                projectParticipantEvent(tx, eventCache, eventChanges, shapedEvent);
+              } else if (shapedEvent.entity_kind === "timeline_event") {
+                projectTimelineEvent(tx, eventCache, eventChanges, shapedEvent);
+              }
+            }
+            tx.run(sql.raw(`RELEASE projection_event_${shapedEvent.rawEvent.rowid}`));
+            eventOverlay.commit();
+            mergeProjectionChangeSet(changes, eventChanges);
+          } catch (error) {
+            tx.run(sql.raw(`ROLLBACK TO projection_event_${shapedEvent.rawEvent.rowid}`));
+            tx.run(sql.raw(`RELEASE projection_event_${shapedEvent.rawEvent.rowid}`));
+            forgetLoadedEntries(storedCache);
+            projectionFailures.push({ event: shapedEvent.rawEvent, error });
+          }
+        }
+
+        finalizeDeferredProjection(tx, cache, changes);
+        if (input.projectionWatermark != null) {
+          upsertProjectionState(tx, {
+            projectionWatermark: input.projectionWatermark,
+            lastProjectedAt: projectedAt,
+            lastRebuildAt: input.lastRebuildAt,
+          });
+        }
+      },
+      { behavior: "immediate" },
+    );
   } catch (error) {
     projectionCaches.delete(db);
     throw error;
@@ -2542,8 +2590,6 @@ function projectRangeInternal(
     rawEvents,
     projectionWatermark: committedProjectionWatermark,
     lastRebuildAt: input.mode === "rebuild" ? Date.now() : undefined,
-    initialProjection:
-      input.mode !== "realtime" && currentProjectionState.projection_watermark === 0,
   });
 
   const projectionWatermark =
@@ -2705,7 +2751,6 @@ export function rebuildProjectedState(
       rawEvents,
       projectionWatermark,
       lastRebuildAt,
-      initialProjection: clearState,
       resetCache: clearState,
       clearState,
     });
