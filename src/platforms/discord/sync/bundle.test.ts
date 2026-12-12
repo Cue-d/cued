@@ -159,7 +159,7 @@ describe("buildDiscordSyncBundle", () => {
       discoveredAt: expect.any(Number),
       lastSyncAt: expect.any(Number),
       channels: {
-        "dm-1": { latestMessageId: "100" },
+        "dm-1": { latestMessageId: null },
         "dm-2": { latestMessageId: "300" },
         "dm-3": { latestMessageId: "200" },
       },
@@ -280,6 +280,9 @@ describe("buildDiscordSyncBundle", () => {
     );
 
     expect(hydratedChannelIds).toEqual(["dm-1", "dm-2"]);
+    expect(bundle.sourceCursor).toMatchObject({
+      channels: { "dm-2": { latestMessageId: null }, "dm-3": { latestMessageId: null } },
+    });
     expect(bundle.rawEvents.filter((event) => event.entityKind === "message")).toHaveLength(1);
     expect(bundle.diagnostics).toEqual({
       discordHydration: {
@@ -842,7 +845,7 @@ describe("buildDiscordSyncBundle", () => {
     expect(bundle.hasMore).toBe(false);
   });
 
-  it("bounds latest-message pagination when Discord repeats the same page", async () => {
+  it("keeps the previous cursor when Discord repeats the same page", async () => {
     const fetchedRequests: Array<{ channelId: string; before?: string | null; limit?: number }> =
       [];
 
@@ -913,7 +916,15 @@ describe("buildDiscordSyncBundle", () => {
       { channelId: "dm-1", before: null, limit: 100 },
       { channelId: "dm-1", before: "251", limit: 100 },
     ]);
-    expect(bundle.rawEvents.filter((event) => event.entityKind === "message")).toHaveLength(200);
+    expect(bundle.rawEvents.filter((event) => event.entityKind === "message")).toHaveLength(0);
+    expect(bundle.sourceCursor).toMatchObject({ channels: { "dm-1": { latestMessageId: "150" } } });
+    expect(bundle.diagnostics).toMatchObject({
+      discordHydration: { completedChannelCount: 0, partial: true, breakChannelId: "dm-1" },
+    });
+    expect(findDiscordProof(bundle, "conversation", "dm-1", "latest_messages")).toMatchObject({
+      status: "failed",
+      error: { message: "Discord incremental cursor did not advance before '251'" },
+    });
     expect(bundle.hasMore).toBe(false);
   });
 });
