@@ -1,6 +1,9 @@
 import type { ChildProcess } from "node:child_process";
 import process from "node:process";
+import { setTimeout as delay } from "node:timers/promises";
+import { createLogger } from "../../../core/logging.js";
 import type { CuedDatabase } from "../../../db/database.js";
+import { isSqliteBusyError } from "../../../db/sqlite.js";
 import {
   errorTelemetryProperties,
   safeTelemetryValue,
@@ -8,7 +11,7 @@ import {
 } from "../../../telemetry/context.js";
 import { inspectGoogleOAuthClientConfig } from "../../gmail/oauth/client.js";
 import {
-  importLinkedInStoredAuth,
+  importLinkedInStoredAuthAsync,
   validateLinkedInStoredAuth,
 } from "../../linkedin/auth/keychain-import.js";
 import { importSlackDesktopAuth } from "../../slack/auth/desktop-import.js";
@@ -27,6 +30,7 @@ import {
   buildIntegrationStatus,
   getAuthSessionSummary,
   getIntegrationSummary,
+  holdAuthSession,
   listRequestableIntegrationPlatforms,
   reconcileAbandonedAuthSessions,
   refreshPersistedRequestableIntegrationStates,
@@ -46,9 +50,19 @@ type ConnectLifecycle = {
   shouldQueueAuthenticatedSync?: (platform: Platform, accountKey: string) => boolean;
   wakeIngest?: () => void;
   onRuntimeStateChanged?: () => void;
+  /** Sign-in browser progress changed (finding, downloading, launching). Must be cheap. */
+  onRuntimeProgress?: () => void;
 };
 
 const GMAIL_PENDING_ACCOUNT_KEY_PREFIX = "pending-gmail-";
+
+const authLogger = createLogger("auth");
+
+/**
+ * How a sign-in's result is written while another writer holds the database: a short wait per
+ * try, so the daemon's thread is never held, and tries spread over ten minutes.
+ */
+const AUTH_RESULT_WRITE = { busyTimeoutMs: 50, retryDelayMs: 500, attempts: 1_200 };
 
 function assertConnectPreflight(platform: string) {
   const normalized = parsePlatform(platform.trim().toLowerCase());
@@ -63,8 +77,36 @@ function assertConnectPreflight(platform: string) {
   }
 }
 
+/**
+ * Managed connects that have been requested and not yet handed back, by account. A second
+ * request for the same account (a retry, or a client that timed out and asked again through
+ * another transport) joins the first instead of launching a second sign-in.
+ */
+const managedConnectsInFlight = new Map<string, Promise<unknown>>();
+
 export class IntegrationAuthService {
-  constructor(private readonly db: CuedDatabase) {}
+  constructor(
+    private readonly db: CuedDatabase,
+    private readonly options: {
+      /**
+       * A short-lived CLI process waits for telemetry so the event is not lost at exit. The
+       * daemon must not: awaiting a network round trip here delayed opening the sign-in
+       * window, and the first sync after sign-in, by however long the request took.
+       */
+      awaitTelemetry?: boolean;
+    } = {},
+  ) {}
+
+  private async telemetry(
+    ...args: Parameters<typeof sendTelemetryEventSafe> extends [CuedDatabase, ...infer Rest]
+      ? Rest
+      : never
+  ): Promise<void> {
+    const sent = sendTelemetryEventSafe(this.db, ...args);
+    if (this.options.awaitTelemetry ?? true) {
+      await sent;
+    }
+  }
 
   static usageText(): string {
     return `Usage: cued integrations list | status | capabilities | refresh | interaction start [--session-id <id>] [--ttl-ms <ms>] | interaction end [--session-id <id>] | connect <platform> [account] | disconnect <platform> [account] | remove <platform> [account] | enable <platform> [account] | disable <platform> [account]\nRequestable platforms: ${listRequestableIntegrationPlatforms().join(", ")}`;
@@ -96,8 +138,8 @@ export class IntegrationAuthService {
     return disconnectIntegration(this.db, platform, accountKey);
   }
 
-  remove(platform: string, accountKey?: string) {
-    return removeIntegration(this.db, platform, accountKey);
+  remove(platform: string, accountKey?: string, options?: { deferSyncRunHistory?: boolean }) {
+    return removeIntegration(this.db, platform, accountKey, options);
   }
 
   async connectLocally(
@@ -116,7 +158,7 @@ export class IntegrationAuthService {
 
     assertConnectPreflight(platform);
     const requested = connectIntegration(this.db, platform, accountKey);
-    await sendTelemetryEventSafe(this.db, "integration_setup_started", {
+    await this.telemetry("integration_setup_started", {
       component: "integration_auth",
       operation: "connect_local",
       stage: "start",
@@ -143,7 +185,7 @@ export class IntegrationAuthService {
         lifecycle,
       );
     } catch (error) {
-      await sendTelemetryEventSafe(this.db, "integration_setup_failed", {
+      await this.telemetry("integration_setup_failed", {
         component: "integration_auth",
         operation: "connect_local",
         stage: "runtime",
@@ -161,11 +203,38 @@ export class IntegrationAuthService {
     }
   }
 
-  async connectManaged(
+  connectManaged(
     platform: string,
     accountKey: string | undefined,
     activeAuthSessions: RuntimeAuthSessionMap,
     lifecycle: ConnectLifecycle = {},
+  ): Promise<{
+    integration: ReturnType<typeof getIntegrationSummary>;
+    authSession: ReturnType<typeof getAuthSessionSummary>;
+  }> {
+    type Started = Awaited<ReturnType<IntegrationAuthService["startManagedConnect"]>>;
+    const key = `${platform.trim().toLowerCase()}\u0000${accountKey ?? ""}`;
+    const inFlight = managedConnectsInFlight.get(key) as Promise<Started> | undefined;
+    if (inFlight) {
+      return inFlight;
+    }
+    const started = this.startManagedConnect(
+      platform,
+      accountKey,
+      activeAuthSessions,
+      lifecycle,
+    ).finally(() => {
+      managedConnectsInFlight.delete(key);
+    });
+    managedConnectsInFlight.set(key, started);
+    return started;
+  }
+
+  private async startManagedConnect(
+    platform: string,
+    accountKey: string | undefined,
+    activeAuthSessions: RuntimeAuthSessionMap,
+    lifecycle: ConnectLifecycle,
   ): Promise<{
     integration: ReturnType<typeof getIntegrationSummary>;
     authSession: ReturnType<typeof getAuthSessionSummary>;
@@ -183,10 +252,19 @@ export class IntegrationAuthService {
         authSession: reusable.authSession,
       };
     }
+    // Looking for reusable auth can take seconds; a sign-in may have started meanwhile.
+    const startedMeanwhile = this.findActiveManagedAuthSession(
+      platform,
+      accountKey,
+      activeAuthSessions,
+    );
+    if (startedMeanwhile) {
+      return startedMeanwhile;
+    }
 
     assertConnectPreflight(platform);
     const requested = connectIntegration(this.db, platform, accountKey);
-    await sendTelemetryEventSafe(this.db, "integration_setup_started", {
+    await this.telemetry("integration_setup_started", {
       component: "integration_auth",
       operation: "connect_managed",
       stage: "start",
@@ -197,7 +275,9 @@ export class IntegrationAuthService {
       requested.integration.platform,
       requested.integration.accountKey,
     );
-    const runtime = startAuthSession(this.db, requested.authSession, integration);
+    const runtime = startAuthSession(this.db, requested.authSession, integration, {
+      onProgress: lifecycle.onRuntimeProgress,
+    });
     const running = markAuthSessionInProgress(
       this.db,
       requested.authSession.id,
@@ -209,6 +289,9 @@ export class IntegrationAuthService {
       platform: running.platform,
       accountKey: running.accountKey,
     });
+    // Until its result is recorded, the session is not abandoned just because its worker
+    // has exited: that is exactly when the result is being written.
+    const releaseSession = holdAuthSession(running.id);
 
     runtime.completion
       .then(async (result) => {
@@ -226,7 +309,7 @@ export class IntegrationAuthService {
         lifecycle.onRuntimeStateChanged?.();
       })
       .catch(async (error) => {
-        await sendTelemetryEventSafe(this.db, "integration_setup_failed", {
+        await this.telemetry("integration_setup_failed", {
           component: "integration_auth",
           operation: "connect_managed",
           stage: "runtime",
@@ -246,8 +329,16 @@ export class IntegrationAuthService {
         }
         lifecycle.onRuntimeStateChanged?.();
       })
+      .catch((error) => {
+        authLogger.error("sign-in result could not be recorded", {
+          sessionId: running.id,
+          platform: running.platform,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
       .finally(() => {
         activeAuthSessions.delete(running.id);
+        releaseSession();
       });
 
     return {
@@ -328,6 +419,23 @@ export class IntegrationAuthService {
     return null;
   }
 
+  /**
+   * Runs a database write, waiting its turn while a projection or ingest transaction holds
+   * the database. A sign-in can end at any moment, and its result must not be lost to one.
+   */
+  private async writeWhenFree<T>(write: () => T): Promise<T> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return this.db.withBusyTimeoutSync(AUTH_RESULT_WRITE.busyTimeoutMs, write);
+      } catch (error) {
+        if (!isSqliteBusyError(error) || attempt >= AUTH_RESULT_WRITE.attempts) {
+          throw error;
+        }
+        await delay(AUTH_RESULT_WRITE.retryDelayMs);
+      }
+    }
+  }
+
   private async completeAndSchedule(
     sessionId: string,
     input: Parameters<typeof completeAuthSession>[2],
@@ -336,22 +444,24 @@ export class IntegrationAuthService {
     integration: ReturnType<typeof getIntegrationSummary> | null;
     authSession: ReturnType<typeof getAuthSessionSummary>;
   }> {
-    const completed = completeAuthSession(this.db, sessionId, input);
+    const completed = await this.writeWhenFree(() =>
+      completeAuthSession(this.db, sessionId, input),
+    );
     let integration = completed.integration;
     if (integration?.authState === "authenticated") {
-      await sendTelemetryEventSafe(this.db, "integration_setup_completed", {
+      await this.telemetry("integration_setup_completed", {
         component: "integration_auth",
         operation: "complete",
         stage: "authenticated",
         platform: integration.platform,
       });
-      refreshPersistedRequestableIntegrationStates(this.db);
+      await this.writeWhenFree(() => refreshPersistedRequestableIntegrationStates(this.db));
       integration = getIntegrationSummary(this.db, integration.platform, integration.accountKey);
     } else if (
       completed.authSession?.state === "failed" ||
       completed.authSession?.state === "cancelled"
     ) {
-      await sendTelemetryEventSafe(this.db, "integration_setup_failed", {
+      await this.telemetry("integration_setup_failed", {
         component: "integration_auth",
         operation: "complete",
         stage: completed.authSession.state,
@@ -372,18 +482,23 @@ export class IntegrationAuthService {
       (lifecycle.shouldQueueAuthenticatedSync?.(integration.platform, integration.accountKey) ??
         true)
     ) {
-      if (!this.db.hasQueuedOrRunningRun(integration.platform, integration.accountKey)) {
-        this.db.queueSyncRun({
-          platform: integration.platform,
-          accountKey: integration.accountKey,
-          runType: "sync",
-          trigger: "integration_authenticated",
-          details: {
-            source: integration.platform,
-            accountKey: integration.accountKey,
+      const { platform, accountKey } = integration;
+      const queued = await this.writeWhenFree(() => {
+        if (!this.db.hasQueuedOrRunningRun(platform, accountKey)) {
+          this.db.queueSyncRun({
+            platform,
+            accountKey,
+            runType: "sync",
             trigger: "integration_authenticated",
-          },
-        });
+            details: { source: platform, accountKey, trigger: "integration_authenticated" },
+          });
+          return true;
+        }
+        return Boolean(
+          this.db.expeditePowerDeferredSyncRun(platform, accountKey, "integration_authenticated"),
+        );
+      });
+      if (queued) {
         lifecycle.wakeIngest?.();
       }
     }
@@ -429,7 +544,7 @@ export class IntegrationAuthService {
         reconnectInvalidated: true,
       }).catch(() => []);
     } else {
-      importLinkedInStoredAuth(this.db, { reviveUserRemoved: true });
+      await importLinkedInStoredAuthAsync(this.db, { reviveUserRemoved: true });
     }
 
     const reusableAccountKey = slackPendingDiscoveryRequest ? undefined : accountKey;

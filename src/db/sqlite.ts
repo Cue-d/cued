@@ -46,7 +46,7 @@ function hardenDbPaths(dbPath: string): void {
   }
 }
 
-export function loadOrCreateDatabaseKey(): string {
+function loadOrCreateDatabaseKey(): string {
   const existingKey = loadExistingDatabaseKey();
   if (existingKey) {
     if (shouldUseKeychainBackedDatabaseKey()) {
@@ -58,7 +58,7 @@ export function loadOrCreateDatabaseKey(): string {
   return createAndStoreDatabaseKey();
 }
 
-export function loadExistingDatabaseKey(): string | null {
+function loadExistingDatabaseKey(): string | null {
   return loadExistingDatabaseKeyCandidates()[0] ?? null;
 }
 
@@ -165,7 +165,7 @@ function createAndStoreDatabaseKey(): string {
   return key;
 }
 
-export function migrateDatabaseKeyToCurrentService(): boolean {
+function migrateDatabaseKeyToCurrentService(): boolean {
   const key = loadExistingDatabaseKey();
   if (!key) {
     return false;
@@ -184,6 +184,12 @@ export function migrateDatabaseKeyToCurrentService(): boolean {
     return true;
   }
   return false;
+}
+
+/** Whether a statement failed because another connection holds the lock it needs. */
+export function isSqliteBusyError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /sqlite_(busy|locked)|database is locked|database is busy/i.test(message);
 }
 
 export function openSqliteDatabase(

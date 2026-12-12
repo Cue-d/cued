@@ -2291,4 +2291,51 @@ export const MIGRATIONS: Migration[] = [
       PRIMARY KEY (platform, account_key, alias_source_key)
     );`,
   },
+  {
+    id: "0026_sync_run_errors_run_index",
+    apply: (db) => {
+      if (!tableExists(db, "sync_run_errors")) return;
+      // sync_run_errors.sync_run_id cascades from sync_runs. Without an index on the child
+      // column every deleted run scans the whole errors table, which turned removing one
+      // account with a long sync history into hours of blocked daemon.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_sync_run_errors_sync_run_id
+        ON sync_run_errors(sync_run_id);
+
+        CREATE INDEX IF NOT EXISTS idx_sync_run_errors_platform_account_created
+        ON sync_run_errors(platform, account_key, created_at DESC);
+      `);
+    },
+  },
+  {
+    // Conversations whose every message needs its names re-derived and its search document
+    // rebuilt (a rename, a participant change), worked through by the search-index drain a
+    // slice at a time. The cursor is the last (sent_at, rowid) done, NULL before the first.
+    id: "0027_message_fts_conversation_queue",
+    sql: `CREATE TABLE IF NOT EXISTS message_fts_conversation_queue (
+      conversation_id TEXT PRIMARY KEY,
+      reason TEXT NOT NULL,
+      after_sent_at INTEGER,
+      after_rowid INTEGER,
+      queued_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );`,
+  },
+  {
+    // A one-to-one conversation without a name of its own is named after its participants,
+    // and follows them when a contact is renamed; a name the platform supplied stays. Existing
+    // names equal to the participant names are taken as derived.
+    id: "0028_conversation_name_is_derived",
+    apply: (db) => {
+      if (!tableExists(db, "conversations")) return;
+      addColumnIfMissing(db, "conversations", "name_is_derived INTEGER NOT NULL DEFAULT 0");
+      db.exec(`
+        UPDATE conversations
+        SET name_is_derived = 1
+        WHERE type = 'dm'
+          AND name IS NOT NULL
+          AND name = participant_names
+      `);
+    },
+  },
 ];

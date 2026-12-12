@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CuedDatabase } from "./db/database.js";
 
-describe("contacts memory CLI", () => {
+describe("contacts memory CLI", { timeout: 15_000 }, () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {

@@ -1,10 +1,22 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { type BrowserContext, type Cookie, chromium, type Page, type Request } from "playwright";
+import { promisify } from "node:util";
+import {
+  type BrowserContext,
+  type Cookie,
+  chromium,
+  type Page,
+  type Request,
+} from "playwright-core";
 import { cuedAuthKeychainService } from "../../../core/identity.js";
 import { captureLinkedInSessionData } from "../../linkedin/auth/realtime-capture.js";
 import { buildLinkedInRealtimeAuthResult } from "../../linkedin/auth/session-store.js";
+import { SlackAppRedirectTracker } from "../../slack/auth/app-redirect.js";
 import { SlackCaptureConfirmation } from "../../slack/auth/capture-confirmation.js";
+import {
+  createSlackCaptureReporter,
+  type SlackCaptureReport,
+} from "../../slack/auth/capture-diagnostics.js";
 import {
   isSlackApiTokenRequest,
   SlackRequestTokenCapture,
@@ -15,9 +27,23 @@ import {
   selectSlackWorkspaceCredentials,
 } from "../../slack/auth/workspace-selection.js";
 import {
+  BrowserUnavailableError,
+  describeBrowserSetupFailure,
+  launchFirstAvailableBrowser,
+} from "./browser-launch.js";
+import { type AuthBrowser, authBrowserProfileDir, listAuthBrowsers } from "./browser-resolver.js";
+import {
+  browserSetupFromDownload,
+  createBrowserSetupReporter,
+  formatBrowserSetupLine,
+} from "./browser-setup.js";
+import {
   type ChromiumAuthFailureCode,
   classifyChromiumAuthWaitFailure,
 } from "./chromium-failure.js";
+import { installManagedChromium } from "./managed-browser.js";
+
+const execFileAsync = promisify(execFile);
 
 declare const localStorage: {
   getItem(key: string): string | null;
@@ -88,12 +114,16 @@ function buildChromiumFailureResult(input: {
   errorCode: ChromiumAuthFailureCode;
   stage: string;
   pageSummary?: Record<string, unknown>;
+  errorSummary?: string;
 }): WorkerResult {
   const errorSummaryByCode: Record<ChromiumAuthFailureCode, string> = {
     auth_window_closed: `${input.args.platform} login window closed before authentication completed`,
     auth_timeout: `${input.args.platform} authentication timed out`,
     auth_extraction_failed: `${input.args.platform} authentication data could not be extracted`,
     browser_runtime_failed: `${input.args.platform} browser auth runtime failed`,
+    browser_unavailable: `No browser could be opened for the ${input.args.platform} sign-in window`,
+    slack_browser_bound:
+      "Slack keeps this workspace's sign-in tied to the browser, so Cued can't use it",
   };
   return {
     sessionId: input.args.sessionId,
@@ -109,7 +139,7 @@ function buildChromiumFailureResult(input: {
       stage: input.stage,
       ...input.pageSummary,
     },
-    errorSummary: errorSummaryByCode[input.errorCode],
+    errorSummary: input.errorSummary ?? errorSummaryByCode[input.errorCode],
   };
 }
 
@@ -151,22 +181,86 @@ function getTimeoutMs(): number {
   return Number.isFinite(configured) && configured > 0 ? configured : 15 * 60_000;
 }
 
-function getExecutablePath(): string | undefined {
-  return process.env.CUED_CHROMIUM_EXECUTABLE_PATH || undefined;
-}
-
-function bringAuthBrowserToFront(): void {
+/**
+ * Brings the sign-in window forward by process id. The person's own copy of the same browser
+ * shares its bundle id, so activating by bundle id could raise their window instead.
+ */
+async function bringAuthBrowserToFront(profileDir: string): Promise<void> {
   try {
-    execFileSync(
-      "osascript",
-      ["-e", 'tell application id "com.google.chrome.for.testing" to activate'],
-      {
-        stdio: ["ignore", "ignore", "ignore"],
-      },
-    );
+    const { stdout } = await execFileAsync("/bin/ps", ["-axo", "pid=,args="]);
+    const line = stdout
+      .split("\n")
+      .find(
+        (entry) => entry.includes(`--user-data-dir=${profileDir}`) && !entry.includes("--type="),
+      );
+    const pid = Number(line?.trim().split(/\s+/)[0]);
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    await execFileAsync("/usr/bin/osascript", [
+      "-l",
+      "JavaScript",
+      "-e",
+      `ObjC.import("AppKit"); $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}).activateWithOptions($.NSApplicationActivateAllWindows)`,
+    ]);
   } catch {
     // Best-effort only: auth can still proceed if macOS refuses activation.
   }
+}
+
+const reportBrowserSetup = createBrowserSetupReporter((progress) => {
+  process.stderr.write(`${formatBrowserSetupLine(progress)}\n`);
+});
+
+/**
+ * Slack sign-in uses Cued's own Chromium first. Google Chrome (and other branded browsers)
+ * support device-bound sessions, and Slack binds some workspaces' sessions to the browser that
+ * made them: the session then only works inside that browser, so Cued cannot sync with it.
+ * Cued's Chromium does not create device-bound sessions, as was the case when it was bundled.
+ */
+function prefersManagedBrowser(platform: Platform): boolean {
+  return platform === "slack";
+}
+
+async function launchAuthContext(
+  baseProfileDir: string,
+  platform: Platform,
+): Promise<{ context: BrowserContext; browser: AuthBrowser; profileDir: string }> {
+  const configured = Boolean(process.env.CUED_CHROMIUM_EXECUTABLE_PATH?.trim());
+  reportBrowserSetup({ stage: "finding", receivedBytes: null, totalBytes: null, error: null });
+  const { result, browser } = await launchFirstAvailableBrowser({
+    candidates: listAuthBrowsers(),
+    preferManaged: !configured && prefersManagedBrowser(platform),
+    installManaged: configured
+      ? null
+      : () =>
+          installManagedChromium({
+            onProgress: (progress) => reportBrowserSetup(browserSetupFromDownload(progress)),
+          }),
+    launch: async (candidate) => {
+      reportBrowserSetup({
+        stage: "launching",
+        receivedBytes: null,
+        totalBytes: null,
+        error: null,
+      });
+      const profileDir = authBrowserProfileDir(baseProfileDir, candidate);
+      mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      const context = await chromium.launchPersistentContext(profileDir, {
+        headless: false,
+        executablePath: candidate.executablePath,
+        args: ["--disable-blink-features=AutomationControlled"],
+        viewport: { width: 1280, height: 900 },
+      });
+      return { context, profileDir };
+    },
+  });
+  reportBrowserSetup({ stage: "ready", receivedBytes: null, totalBytes: null, error: null });
+  return { ...result, browser };
+}
+
+function summarizeBrowser(browser: AuthBrowser | null): Record<string, unknown> {
+  return browser
+    ? { browser: { name: browser.name, version: browser.version, source: browser.source } }
+    : {};
 }
 
 function storeInKeychain(service: string, account: string, secret: Record<string, unknown>): void {
@@ -191,6 +285,10 @@ function firstOpenPage(context: BrowserContext): Page | null {
   return null;
 }
 
+function slackTeamIdFromUrl(url: string): string | undefined {
+  return /^https:\/\/app\.slack\.com\/client\/([TE][A-Z0-9]+)/.exec(url)?.[1];
+}
+
 function isSlackWorkspaceUrl(url: string): boolean {
   return (
     url.startsWith("https://app.slack.com") ||
@@ -198,8 +296,20 @@ function isSlackWorkspaceUrl(url: string): boolean {
   );
 }
 
+const slackAppRedirects = new SlackAppRedirectTracker<Page>();
+
 async function continueSlackInBrowser(page: Page): Promise<void> {
   if (!page.url().includes("slack.com")) {
+    return;
+  }
+
+  // Signed in, but parked on Slack's open-the-app page (for instance after "Open in Slack app"
+  // was clicked): open the workspace in this browser so Cued can save it.
+  const workspaceUrl = slackAppRedirects.next(page, page.url());
+  if (workspaceUrl) {
+    await page
+      .goto(workspaceUrl, { waitUntil: "domcontentloaded", timeout: 15_000 })
+      .catch(() => {});
     return;
   }
 
@@ -259,8 +369,9 @@ async function extractSlackAuth(
   requestTokens: SlackRequestTokenCapture,
   verificationState: SlackVerificationState,
   confirmation: SlackCaptureConfirmation,
+  report: SlackCaptureReport,
 ): Promise<ExtractedAuth | null> {
-  if (!confirmation.ready() || !isSlackWorkspaceUrl(page.url())) {
+  if (!isSlackWorkspaceUrl(page.url())) {
     return null;
   }
 
@@ -271,8 +382,19 @@ async function extractSlackAuth(
   const explicitAccount =
     accountKey !== "default" && !accountKey.startsWith(SLACK_PENDING_ACCOUNT_KEY_PREFIX);
   const expectedTeamId = explicitAccount ? accountKey : team?.teamId;
-  if (!expectedTeamId) return null;
+  if (!expectedTeamId) {
+    report("no_workspace_token", { team: slackTeamIdFromUrl(page.url()) });
+    return null;
+  }
+  report("workspace_open", { team: expectedTeamId });
+  // Each workspace waits out its own failures, so one that keeps failing cannot hold up
+  // another open in the same window.
+  if (!confirmation.ready(expectedTeamId)) return null;
   const cookies = await context.cookies(["https://slack.com", "https://app.slack.com", page.url()]);
+  if (!cookies.some((cookie) => cookie.name === "d" && cookie.value)) {
+    report("no_session_cookie", { team: expectedTeamId });
+    return null;
+  }
   const tokens = [...new Set([...requestTokens.candidates(), ...(team ? [team.token] : [])])].slice(
     0,
     5,
@@ -452,6 +574,7 @@ async function maybeExtractAuth(
   requestTokens: SlackRequestTokenCapture,
   verificationState: SlackVerificationState,
   confirmation: SlackCaptureConfirmation,
+  report: SlackCaptureReport,
 ): Promise<ExtractedAuth | null> {
   switch (args.platform) {
     case "slack":
@@ -462,6 +585,7 @@ async function maybeExtractAuth(
         requestTokens,
         verificationState,
         confirmation,
+        report,
       );
     case "discord":
       return extractDiscordAuth(context, page, args.accountKey);
@@ -472,6 +596,33 @@ async function maybeExtractAuth(
 
 function listOpenPages(context: BrowserContext): Page[] {
   return context.pages().filter((page) => !page.isClosed());
+}
+
+// Not `page.waitForTimeout`: that throws once the person closes the page, and the sign-in
+// would end as a crashed browser instead of a closed window.
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const SLACK_BROWSER_BOUND_NOTICE = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Cued can't connect this workspace</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px/1.5 -apple-system, system-ui, sans-serif; max-width: 34rem; margin: 15vh auto; padding: 0 24px; }
+  h1 { font-size: 22px; line-height: 1.3; margin: 0 0 12px; }
+  p { margin: 0 0 12px; }
+</style></head>
+<body>
+  <h1>Cued can't connect this Slack workspace</h1>
+  <p>Slack keeps this workspace's sign-in tied to this browser, so Cued can't use it to sync your messages. Signing in again won't change that.</p>
+  <p>If another workspace is open in this window, go back to its tab and Cued will save it. Otherwise you can close this window.</p>
+</body></html>`;
+
+/** Opens a tab explaining why a workspace can't be connected. Best effort. */
+async function showSlackBrowserBoundNotice(context: BrowserContext): Promise<void> {
+  const notice = await context.newPage().catch(() => null);
+  await notice?.setContent(SLACK_BROWSER_BOUND_NOTICE).catch(() => {});
+  await notice?.bringToFront().catch(() => {});
 }
 
 function getFakeResult(args: WorkerArgs): WorkerResult | null {
@@ -509,22 +660,41 @@ async function run(): Promise<void> {
     return;
   }
 
-  mkdirSync(args.profileDir, { recursive: true });
   let context: BrowserContext | null = null;
+  let browser: AuthBrowser | null = null;
   const requestTokens = new SlackRequestTokenCapture();
-  const reportCaptureDiagnostic = (event: string) => {
-    process.stderr.write(`${JSON.stringify({ provider: "slack", captureDiagnostic: event })}\n`);
-  };
+  const reportCaptureDiagnostic = createSlackCaptureReporter((line) => {
+    process.stderr.write(`${line}\n`);
+  });
   const verificationState = new SlackVerificationState(Date.now, reportCaptureDiagnostic);
   const confirmation = new SlackCaptureConfirmation(reportCaptureDiagnostic);
   let detachSlackCapture: (() => void) | null = null;
   try {
-    context = await chromium.launchPersistentContext(args.profileDir, {
-      headless: false,
-      executablePath: getExecutablePath(),
-      args: ["--disable-blink-features=AutomationControlled"],
-      viewport: { width: 1280, height: 900 },
-    });
+    let profileDir: string;
+    try {
+      ({ context, browser, profileDir } = await launchAuthContext(args.profileDir, args.platform));
+    } catch (error) {
+      if (!(error instanceof BrowserUnavailableError)) throw error;
+      const browserSetup = {
+        stage: "failed",
+        receivedBytes: null,
+        totalBytes: null,
+        error: describeBrowserSetupFailure(error),
+      } as const;
+      reportBrowserSetup(browserSetup);
+      process.stdout.write(
+        JSON.stringify(
+          buildChromiumFailureResult({
+            args,
+            errorCode: "browser_unavailable",
+            stage: "browser_launch",
+            pageSummary: { browserAttempts: error.attempts, browserSetup },
+            errorSummary: error.message,
+          }),
+        ),
+      );
+      return;
+    }
 
     if (args.platform === "slack") {
       const onSlackRequest = (request: Request) => {
@@ -551,11 +721,25 @@ async function run(): Promise<void> {
       await page.goto(args.launchTarget, { waitUntil: "domcontentloaded" });
     }
     await page.bringToFront().catch(() => {});
-    bringAuthBrowserToFront();
+    await bringAuthBrowserToFront(profileDir);
 
     const deadline = Date.now() + getTimeoutMs();
     let lastObservedUrls: string[] = [];
     let lastExtractionError: string | null = null;
+    let browserBoundNoticeShown = false;
+    // A sign-in that ends without saving anything, after Slack refused a workspace for being
+    // tied to the browser, records that as the reason rather than a closed window or timeout.
+    const browserBoundFailure = (stage: string) => {
+      const teams = args.platform === "slack" ? verificationState.browserBoundTeams() : [];
+      return teams.length === 0
+        ? null
+        : buildChromiumFailureResult({
+            args,
+            errorCode: "slack_browser_bound",
+            stage,
+            pageSummary: { ...summarizeBrowser(browser), browserBoundTeams: teams },
+          });
+    };
     while (Date.now() < deadline) {
       lastExtractionError = null;
       const openPages = listOpenPages(context);
@@ -564,12 +748,14 @@ async function run(): Promise<void> {
       if (openPages.length === 0 || !page || page.isClosed()) {
         process.stdout.write(
           JSON.stringify(
-            buildChromiumFailureResult({
-              args,
-              state: "cancelled",
-              errorCode: "auth_window_closed",
-              stage: "browser_closed",
-            }),
+            browserBoundFailure("browser_closed") ??
+              buildChromiumFailureResult({
+                args,
+                state: "cancelled",
+                errorCode: "auth_window_closed",
+                stage: "browser_closed",
+                pageSummary: summarizeBrowser(browser),
+              }),
           ),
         );
         return;
@@ -587,11 +773,20 @@ async function run(): Promise<void> {
             requestTokens,
             verificationState,
             confirmation,
+            reportCaptureDiagnostic,
           );
           if (!extracted) {
             continue;
           }
-          storeInKeychain(extracted.keychainService, extracted.keychainAccount, extracted.secret);
+          try {
+            storeInKeychain(extracted.keychainService, extracted.keychainAccount, extracted.secret);
+          } catch {
+            // The error can quote the command line, which holds the secret: report the step only.
+            if (args.platform === "slack") {
+              reportCaptureDiagnostic("store_failed", { team: extracted.keychainAccount });
+            }
+            throw new Error(`Could not save the ${args.platform} sign-in to the keychain`);
+          }
           const result: WorkerResult = {
             sessionId: args.sessionId,
             platform: args.platform,
@@ -601,6 +796,7 @@ async function run(): Promise<void> {
             keychainAccount: extracted.keychainAccount,
             resultSummary: {
               ...extracted.resultSummary,
+              ...summarizeBrowser(browser),
             },
             errorSummary: null,
           };
@@ -612,10 +808,25 @@ async function run(): Promise<void> {
         }
       }
 
-      await page.waitForTimeout(1000);
+      if (
+        !browserBoundNoticeShown &&
+        args.platform === "slack" &&
+        verificationState.browserBoundTeams().length > 0
+      ) {
+        browserBoundNoticeShown = true;
+        await showSlackBrowserBoundNotice(context);
+      }
+
+      await sleep(1000);
     }
 
+    const boundAtDeadline = browserBoundFailure("wait_for_auth");
+    if (boundAtDeadline) {
+      process.stdout.write(JSON.stringify(boundAtDeadline));
+      return;
+    }
     const pageSummary = {
+      ...summarizeBrowser(browser),
       ...summarizeOpenPages(args.platform, listOpenPages(context)),
       lastPageStates: [
         ...new Set(lastObservedUrls.map((url) => summarizeChromiumPageState(args.platform, url))),
