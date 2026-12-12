@@ -49,3 +49,17 @@ export function printJson(value: unknown): void {
 export function isUnsupportedDaemonCommand(response: { ok: boolean; error?: string }): boolean {
   return !response.ok && response.error === "Unsupported command";
 }
+
+export function parseFlagValue(args: string[], flag: string): string | undefined {
+  const index = args.findIndex((value) => value === flag);
+  return index >= 0 ? args[index + 1] : undefined;
+}
+
+export function printDaemonResult(response: {
+  ok: boolean;
+  error?: string;
+  result?: unknown;
+}): void {
+  if (!response.ok) throw new Error(response.error ?? "Daemon request failed");
+  printJson(response.result ?? null);
+}

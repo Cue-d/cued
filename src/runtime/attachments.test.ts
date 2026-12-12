@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { lookup } from "node:dns/promises";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CUED_DAEMON_LOG_PATH } from "../core/config.js";
 import { CuedDatabase } from "../db/database.js";
 import {
   buildPinnedLookup,
@@ -48,6 +49,7 @@ describe("attachment service", () => {
   const originalHome = homedir();
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     lookupMock.mockReset();
     vi.mocked(homedir).mockReturnValue(originalHome);
     while (cleanupPaths.length > 0) {
@@ -223,6 +225,87 @@ describe("attachment service", () => {
     ]);
 
     db.close();
+  });
+
+  function stubPDFHelper(response: string) {
+    const dir = mkdtempSync(join(tmpdir(), "cued-pdf-helper-"));
+    tempDirs.push(dir);
+    const path = join(dir, "helper");
+    writeFileSync(
+      path,
+      `#!/bin/sh
+[ "$1" = attachments ] && [ "$2" = pdf-text ] && [ -f "$3" ] || exit 1
+printf '%s' "$FAKE_PDF_OUTPUT"
+`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv("FAKE_PDF_OUTPUT", response);
+    vi.stubEnv("CUED_NATIVE_BINARY", path);
+  }
+
+  it("keeps malformed PDF output private and backs off before retrying cached bytes", async () => {
+    const db = seedLocalAttachment("scan", "application/pdf; version=1.7", pdfFixture("test"));
+    const input = { attachmentId: "attachment-1" };
+    try {
+      stubPDFHelper('{"text":"synthetic-secret');
+      const failed = await fetchAttachment(db, input);
+      expect(failed.cache?.status).toBe("ready");
+      expect(failed.content).toMatchObject({
+        status: "failed",
+        hasText: false,
+        lastError: "PDF text extraction failed",
+      });
+      const log = existsSync(CUED_DAEMON_LOG_PATH)
+        ? readFileSync(CUED_DAEMON_LOG_PATH, "utf8")
+        : "";
+      expect(log).not.toContain("synthetic-secret");
+      stubPDFHelper('{"text":"recovered","truncated":false}');
+      expect((await fetchAttachment(db, input)).content?.status).toBe("failed");
+      sqlite(db)
+        .prepare("UPDATE attachment_content SET updated_at = ?")
+        .run(Date.now() - 60_001);
+      expect((await fetchAttachment(db, { ...input, extractText: false })).content?.status).toBe(
+        "failed",
+      );
+      expect(await fetchAttachment(db, input)).toMatchObject({
+        cacheHit: true,
+        content: { status: "ready", hasText: true },
+      });
+      expect(searchAttachments(db, { query: "recovered" })).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("uses the provider's PDF filename on deferred extraction, even with generic MIME", async () => {
+    const db = seedLocalAttachment("download.bin", "application/octet-stream", "");
+    const input = { attachmentId: "attachment-1" };
+    try {
+      sqlite(db)
+        .prepare(`UPDATE message_attachments SET access_kind = 'provider_fetch',
+        local_path = NULL, access_ref_json = '{}'`)
+        .run();
+      const cached = await fetchAttachment(db, {
+        ...input,
+        extractText: false,
+        providerFetchers: {
+          imessage: async () => ({
+            filename: "report.PDF",
+            buffer: Buffer.from(pdfFixture("report")),
+          }),
+        },
+      });
+      expect(cached.content).toBeNull();
+      expect(cached.localPath).toMatch(/\.pdf$/);
+      stubPDFHelper('{"text":"indexable","truncated":false}');
+      expect(await fetchAttachment(db, input)).toMatchObject({
+        cacheHit: true,
+        content: { status: "ready", hasText: true },
+      });
+      expect(searchAttachments(db, { query: "indexable" })).toHaveLength(1);
+    } finally {
+      db.close();
+    }
   });
 
   const helper = process.platform === "darwin" ? resolveMacOSNativeBinary(undefined) : null;

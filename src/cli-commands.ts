@@ -1,16 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import process from "node:process";
 import {
   isUnsupportedDaemonCommand,
+  parseFlagValue,
+  printDaemonResult,
   printJson,
   resolvePermissionsScriptPath,
 } from "./cli-common.js";
-import {
-  DaemonRequestTimeoutError,
-  isDaemonConnectionUnavailable,
-  sendDaemonRequest,
-} from "./client.js";
+import { runContactsCommand } from "./cli-contacts.js";
+import { runIntegrationCommand } from "./cli-integrations.js";
+import { runTelemetryCommand } from "./cli-telemetry.js";
+import { DaemonRequestTimeoutError, sendDaemonRequest } from "./client.js";
 import { getCurrentAppVersion, getCurrentReleaseChannel } from "./core/app-metadata.js";
 import { CUED_DB_PATH, CUED_SOCKET_PATH, ensureCuedDirs } from "./core/config.js";
 import { resolveHostOS } from "./core/platform-capabilities.js";
@@ -36,27 +37,14 @@ import {
   describeBrowserSetup,
 } from "./platforms/core/auth/browser-setup.js";
 import { installManagedChromium } from "./platforms/core/auth/managed-browser.js";
-import { IntegrationAuthService } from "./platforms/core/auth/service.js";
 import {
-  getIntegrationSummary,
   listIntegrationStates,
   listMenuBarIntegrationStates,
 } from "./platforms/core/state/status.js";
-import {
-  getPlatformFeatureMatrixRow,
-  getPlatformFutureFeatureNotes,
-  getPlatformHelperRequirements,
-  getPlatformPermissionRequirements,
-  getSupportedHostOsForPlatform,
-  isOnboardingVisiblePlatform,
-  PLATFORM_VALUES,
-  platformSupportsMultipleAccounts,
-} from "./platforms/core/types.js";
 import { runDaemon } from "./runtime/daemon/server.js";
 import { buildDoctorReport, buildPermissionStatus } from "./runtime/doctor.js";
 import {
   doctorHooksConfig,
-  emitHookEvent,
   HOOK_EVENT_NAMES,
   initHooksConfig,
   testHookEvent,
@@ -82,7 +70,6 @@ import {
 } from "./runtime/updater/service.js";
 import { runSetupTUI } from "./setup.js";
 import { getGlobalCuedSkillStatus, installGlobalCuedSkill } from "./skills/install.js";
-import { getTelemetryStatus, sendTelemetryEvent, setTelemetryEnabled } from "./telemetry/client.js";
 import {
   durationBucket,
   errorTelemetryProperties,
@@ -149,77 +136,6 @@ function isDaemonTimeout(error: unknown): error is DaemonRequestTimeoutError {
   return error instanceof DaemonRequestTimeoutError;
 }
 
-function parseFlagValue(args: string[], flag: string): string | undefined {
-  const index = args.findIndex((value) => value === flag);
-  return index >= 0 ? args[index + 1] : undefined;
-}
-
-function parseIntegerFlag(args: string[], flag: string): number | undefined {
-  const raw = parseFlagValue(args, flag);
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (!/^-?\d+$/.test(raw)) {
-    throw new Error(`${flag} must be an integer.`);
-  }
-  return Number(raw);
-}
-
-function parseJsonFlag(args: string[], flag: string): unknown {
-  const raw = parseFlagValue(args, flag);
-  if (raw === undefined) {
-    return undefined;
-  }
-  try {
-    return JSON.parse(raw) as unknown;
-  } catch (error) {
-    throw new Error(
-      `${flag} must be valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-}
-
-function parseFreeTextArgument(args: string[], startIndex: number): string | undefined {
-  const bodyTokens = args.slice(startIndex).filter((value, index, values) => {
-    if (value.startsWith("--")) {
-      return false;
-    }
-    const previous = index > 0 ? values[index - 1] : undefined;
-    return previous === undefined || !previous.startsWith("--");
-  });
-  return bodyTokens.length > 0 ? bodyTokens.join(" ") : undefined;
-}
-
-function parseContactMergeBatchFile(path: string): Array<{
-  primaryContactId: string;
-  secondaryContactId: string;
-  reason?: string | null;
-}> {
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-  if (!Array.isArray(parsed)) {
-    throw new Error("Merge batch file must contain a JSON array.");
-  }
-  return parsed.map((value, index) => {
-    if (!value || typeof value !== "object") {
-      throw new Error(`Merge batch item ${index} must be an object.`);
-    }
-    const item = value as Record<string, unknown>;
-    if (typeof item.primaryContactId !== "string" || typeof item.secondaryContactId !== "string") {
-      throw new Error(
-        `Merge batch item ${index} must include primaryContactId and secondaryContactId strings.`,
-      );
-    }
-    if (item.reason !== undefined && item.reason !== null && typeof item.reason !== "string") {
-      throw new Error(`Merge batch item ${index} reason must be a string when provided.`);
-    }
-    return {
-      primaryContactId: item.primaryContactId,
-      secondaryContactId: item.secondaryContactId,
-      reason: item.reason ?? null,
-    };
-  });
-}
-
 function getAppStatusMetadata(db: ReturnType<typeof openCuedDatabase>) {
   return {
     hostOs: resolveHostOS(),
@@ -227,19 +143,6 @@ function getAppStatusMetadata(db: ReturnType<typeof openCuedDatabase>) {
     releaseChannel: getCurrentReleaseChannel(),
     install: db.getAppMetadata(),
   };
-}
-
-async function safeEmitHookEvent(
-  event: (typeof HOOK_EVENT_NAMES)[number],
-  payload: unknown,
-): Promise<void> {
-  try {
-    await emitHookEvent(event, payload as Record<string, unknown>);
-  } catch (error) {
-    console.warn(
-      `[cued hooks] ${event} failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
 }
 
 async function buildLocalStatusFallback(error: DaemonRequestTimeoutError) {
@@ -319,72 +222,6 @@ async function buildLocalDoctorFallback(error: DaemonRequestTimeoutError) {
       fallbackError: fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
       dbPath: CUED_DB_PATH,
     };
-  }
-}
-
-async function handleLocalIntegrationCommand(
-  subcommand: string | undefined,
-  rest: string[],
-): Promise<unknown> {
-  if (subcommand === "capabilities") {
-    return PLATFORM_VALUES.map((platform) => ({
-      platform,
-      supportedHostOs: getSupportedHostOsForPlatform(platform),
-      onboardingVisible: isOnboardingVisiblePlatform(platform),
-      supportsMultipleAccounts: platformSupportsMultipleAccounts(platform),
-      permissionRequirements: getPlatformPermissionRequirements(platform),
-      helperRequirements: getPlatformHelperRequirements(platform),
-      features: getPlatformFeatureMatrixRow(platform),
-      futureFeatures: getPlatformFutureFeatureNotes(platform),
-    }));
-  }
-
-  const db = openCuedDatabase();
-  const service = new IntegrationAuthService(db);
-  try {
-    switch (subcommand) {
-      case "list":
-      case "status":
-        return service.listStatus();
-      case "refresh":
-        return await service.refresh();
-      case "connect": {
-        if (!rest[0]) {
-          throw new Error("Usage: cued integrations connect <platform> [account]");
-        }
-        return await service.connectLocally(rest[0], rest[1], {
-          emitAuthenticatedHook: async (platform, accountKey) => {
-            await safeEmitHookEvent("integration.authenticated", {
-              integration: getIntegrationSummary(db, platform, accountKey),
-            });
-          },
-        });
-      }
-      case "disconnect":
-        if (!rest[0]) {
-          throw new Error("Usage: cued integrations disconnect <platform> [account]");
-        }
-        return service.disconnect(rest[0], rest[1]);
-      case "remove":
-        if (!rest[0]) {
-          throw new Error("Usage: cued integrations remove <platform> [account]");
-        }
-        return service.remove(rest[0], rest[1]);
-      case "enable":
-        if (!rest[0]) {
-          throw new Error("Usage: cued integrations enable <platform> [account]");
-        }
-        return service.enable(rest[0], rest[1]);
-      case "disable":
-        if (!rest[0]) {
-          throw new Error("Usage: cued integrations disable <platform> [account]");
-        }
-        return service.disable(rest[0], rest[1]);
-      default:
-        throw new Error(service.usage());
-    }
-  } finally {
-    db.close();
   }
 }
 
@@ -544,11 +381,6 @@ export async function runCommand(): Promise<void> {
       return;
     }
     console.log(lines.join("\n"));
-    return;
-  }
-
-  if (command === "integrations" && !existsSync(CUED_SOCKET_PATH)) {
-    printJson(await handleLocalIntegrationCommand(subcommand, rest));
     return;
   }
 
@@ -747,100 +579,8 @@ export async function runCommand(): Promise<void> {
         default:
           throw new Error("Usage: cued skill install-global | status");
       }
-    case "telemetry": {
-      if (subcommand === "app-launched") {
-        const response = await sendDaemonRequest({
-          command: "telemetry-app-launched",
-          appVersion: getCurrentAppVersion(),
-        }).catch((error) => {
-          // A timed-out daemon may already have recorded the event.
-          if (!isDaemonConnectionUnavailable(error)) {
-            throw error;
-          }
-          return null;
-        });
-        if (response && !isUnsupportedDaemonCommand(response)) {
-          if (!response.ok) {
-            throw new Error(response.error ?? "Daemon launch telemetry request failed");
-          }
-          printJson(response.result);
-          return;
-        }
-      }
-      const db = openCuedDatabase();
-      try {
-        switch (subcommand) {
-          case "status":
-            printJson(getTelemetryStatus(db));
-            return;
-          case "enable":
-            setTelemetryEnabled(db, true);
-            await sendTelemetryEventSafe(db, "diagnostics_opt_in_changed", {
-              component: "telemetry",
-              operation: "set_enabled",
-              enabled: true,
-            });
-            printJson(getTelemetryStatus(db));
-            return;
-          case "disable":
-            setTelemetryEnabled(db, false);
-            printJson(getTelemetryStatus(db));
-            return;
-          case "app-launched":
-            await sendTelemetryEventSafe(db, "app_launched", {
-              component: "native_app",
-              operation: "launch",
-            });
-            printJson({ ok: true });
-            return;
-          case "permission-requested": {
-            const permissionKind = parseFlagValue(rest, "--kind") ?? "unknown";
-            await sendTelemetryEventSafe(db, "permission_requested", {
-              component: "permissions",
-              operation: "request",
-              permission_kind: permissionKind,
-            });
-            printJson({ ok: true });
-            return;
-          }
-          case "rollback-started":
-          case "rollback-completed":
-          case "rollback-failed": {
-            const eventName =
-              subcommand === "rollback-started"
-                ? "rollback_started"
-                : subcommand === "rollback-completed"
-                  ? "rollback_completed"
-                  : "rollback_failed";
-            await sendTelemetryEventSafe(db, eventName, {
-              component: "updater",
-              operation: "rollback",
-              update_stage: subcommand.replace("rollback-", ""),
-              target_version: parseFlagValue(rest, "--target-version") ?? getCurrentAppVersion(),
-            });
-            printJson({ ok: true });
-            return;
-          }
-          case "smoke":
-            printJson(
-              await sendTelemetryEvent(db, "sync_failed", {
-                platform: "imessage",
-                subsystem: "sync",
-                error_code: "cli_smoke",
-                fingerprint: "0123456789abcdef0123456789abcdef",
-                test_event: true,
-              }),
-            );
-            return;
-          default:
-            throw new Error(
-              "Usage: cued telemetry status | enable | disable | app-launched | permission-requested --kind KIND | rollback-started|rollback-completed|rollback-failed [--target-version VERSION] | smoke",
-            );
-        }
-      } finally {
-        db.close();
-      }
-    }
+    case "telemetry":
+      return runTelemetryCommand(subcommand, rest);
     case "login-item":
       switch (subcommand) {
         case "enable":
@@ -960,118 +700,7 @@ export async function runCommand(): Promise<void> {
       }
       break;
     case "integrations":
-      switch (subcommand) {
-        case "list":
-        case "status":
-          response = await sendDaemonRequest({ command: "integrations-list" });
-          if (isUnsupportedDaemonCommand(response)) {
-            printJson(await handleLocalIntegrationCommand(subcommand, rest));
-            return;
-          }
-          break;
-        case "capabilities":
-          printJson(await handleLocalIntegrationCommand(subcommand, rest));
-          return;
-        case "refresh":
-          response = await sendDaemonRequest({ command: "integrations-refresh" });
-          if (isUnsupportedDaemonCommand(response)) {
-            printJson(await handleLocalIntegrationCommand(subcommand, rest));
-            return;
-          }
-          break;
-        case "interaction":
-          if (rest[0] === "start") {
-            response = await sendDaemonRequest({
-              command: "integrations-interaction-start",
-              sessionId: parseFlagValue(rest, "--session-id"),
-              ttlMs: Number.parseInt(parseFlagValue(rest, "--ttl-ms") ?? "", 10) || undefined,
-            });
-            break;
-          }
-          if (rest[0] === "end") {
-            response = await sendDaemonRequest({
-              command: "integrations-interaction-end",
-              sessionId: parseFlagValue(rest, "--session-id"),
-            });
-            break;
-          }
-          throw new Error(
-            "Usage: cued integrations interaction start [--session-id <id>] [--ttl-ms <ms>] | end [--session-id <id>]",
-          );
-        case "connect":
-          if (!rest[0]) {
-            throw new Error("Usage: cued integrations connect <platform> [account]");
-          }
-          response = await sendDaemonRequest({
-            command: "integrations-connect",
-            platform: rest[0],
-            accountKey: rest[1],
-          });
-          if (isUnsupportedDaemonCommand(response)) {
-            printJson(await handleLocalIntegrationCommand(subcommand, rest));
-            return;
-          }
-          break;
-        case "disconnect":
-          if (!rest[0]) {
-            throw new Error("Usage: cued integrations disconnect <platform> [account]");
-          }
-          response = await sendDaemonRequest({
-            command: "integrations-disconnect",
-            platform: rest[0],
-            accountKey: rest[1],
-          });
-          if (isUnsupportedDaemonCommand(response)) {
-            printJson(await handleLocalIntegrationCommand(subcommand, rest));
-            return;
-          }
-          break;
-        case "remove":
-          if (!rest[0]) {
-            throw new Error("Usage: cued integrations remove <platform> [account]");
-          }
-          response = await sendDaemonRequest({
-            command: "integrations-remove",
-            platform: rest[0],
-            accountKey: rest[1],
-          });
-          if (isUnsupportedDaemonCommand(response)) {
-            printJson(await handleLocalIntegrationCommand(subcommand, rest));
-            return;
-          }
-          break;
-        case "enable":
-          if (!rest[0]) {
-            throw new Error("Usage: cued integrations enable <platform> [account]");
-          }
-          response = await sendDaemonRequest({
-            command: "integrations-enable",
-            platform: rest[0],
-            accountKey: rest[1],
-          });
-          if (isUnsupportedDaemonCommand(response)) {
-            printJson(await handleLocalIntegrationCommand(subcommand, rest));
-            return;
-          }
-          break;
-        case "disable":
-          if (!rest[0]) {
-            throw new Error("Usage: cued integrations disable <platform> [account]");
-          }
-          response = await sendDaemonRequest({
-            command: "integrations-disable",
-            platform: rest[0],
-            accountKey: rest[1],
-          });
-          if (isUnsupportedDaemonCommand(response)) {
-            printJson(await handleLocalIntegrationCommand(subcommand, rest));
-            return;
-          }
-          break;
-        default:
-          throw new Error(IntegrationAuthService.usageText());
-      }
-      break;
+      return runIntegrationCommand(subcommand, rest);
     case "attachments":
       switch (subcommand) {
         case "list":
@@ -1135,110 +764,7 @@ export async function runCommand(): Promise<void> {
       }
       throw new Error("Usage: cued sync run [source] | cued sync resume");
     case "contacts":
-      if (subcommand === "memory" || subcommand === "memories") {
-        const memoryCommand = rest[0];
-        const args = rest.slice(1);
-        const db = openCuedDatabase();
-        try {
-          switch (memoryCommand) {
-            case "add": {
-              const contactId = args[0];
-              const body = parseFlagValue(args, "--body") ?? parseFreeTextArgument(args, 1);
-              if (!contactId || !body) {
-                throw new Error(
-                  "Usage: cued contacts memory add <contact-id> <memory> [--source SOURCE] [--confidence 0-100] [--evidence JSON] [--supersedes MEMORY_ID]",
-                );
-              }
-              printJson(
-                db.addContactMemory({
-                  contactId,
-                  body,
-                  sourceKind: parseFlagValue(args, "--source") ?? "agent",
-                  evidence: parseJsonFlag(args, "--evidence"),
-                  confidence: parseIntegerFlag(args, "--confidence") ?? null,
-                  supersedesMemoryId: parseFlagValue(args, "--supersedes") ?? null,
-                  createdBy: parseFlagValue(args, "--created-by") ?? "cued-cli",
-                }),
-              );
-              return;
-            }
-            case "list": {
-              const contactId = args[0];
-              if (!contactId) {
-                throw new Error(
-                  "Usage: cued contacts memory list <contact-id> [--all] [--limit N]",
-                );
-              }
-              const includeAll = args.includes("--all") || args.includes("--include-stale");
-              const explicitLimit = parseIntegerFlag(args, "--limit");
-              printJson(
-                db.listContactMemories({
-                  contactId,
-                  limit: explicitLimit,
-                  all: explicitLimit === undefined,
-                  includeStale: includeAll,
-                }),
-              );
-              return;
-            }
-            case "invalidate":
-            case "stale": {
-              const memoryId = args[0];
-              if (!memoryId) {
-                throw new Error("Usage: cued contacts memory invalidate <memory-id>");
-              }
-              printJson(db.markContactMemoryStale(memoryId));
-              return;
-            }
-            default:
-              throw new Error(
-                "Usage: cued contacts memory add <contact-id> <memory> [--source SOURCE] [--confidence 0-100] [--evidence JSON] [--supersedes MEMORY_ID] | cued contacts memory list <contact-id> [--all] [--limit N] | cued contacts memory invalidate <memory-id>",
-              );
-          }
-        } finally {
-          db.close();
-        }
-      }
-      if (subcommand === "merge-batch") {
-        const batchPath = rest[0];
-        if (!batchPath) {
-          throw new Error("Usage: cued contacts merge-batch <merges.json> [--apply]");
-        }
-        const merges = parseContactMergeBatchFile(batchPath);
-        const apply = rest.includes("--apply");
-        if (!apply) {
-          const db = openCuedDatabaseReadOnly();
-          try {
-            const decisions = db.planContactMergeDecisions(merges);
-            printJson({
-              applied: false,
-              mergeCount: decisions.length,
-              decisions,
-            });
-          } finally {
-            db.close();
-          }
-          return;
-        }
-        response = await sendDaemonRequest({
-          command: "contacts-merge-batch",
-          merges,
-          apply: true,
-        });
-        break;
-      }
-      if (subcommand !== "merge" || !rest[0] || !rest[1]) {
-        throw new Error(
-          "Usage: cued contacts merge <primary-contact-id> <secondary-contact-id> [--reason TEXT] | cued contacts merge-batch <merges.json> [--apply] | cued contacts memory add|list|invalidate ...",
-        );
-      }
-      response = await sendDaemonRequest({
-        command: "contacts-merge",
-        primaryContactId: rest[0],
-        secondaryContactId: rest[1],
-        reason: parseFlagValue(rest.slice(2), "--reason"),
-      });
-      break;
+      return runContactsCommand(subcommand, rest);
     case "rebuild":
       response = await sendDaemonRequest({ command: "rebuild" });
       break;
@@ -1255,9 +781,5 @@ export async function runCommand(): Promise<void> {
       throw new Error(`Unknown command: ${command}`);
   }
 
-  if (!response.ok) {
-    throw new Error(response.error ?? "Daemon request failed");
-  }
-
-  printJson(response.result ?? null);
+  printDaemonResult(response);
 }

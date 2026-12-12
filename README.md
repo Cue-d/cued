@@ -73,16 +73,26 @@ Use `cued setup` any time you want to revisit install state, permissions, and ne
 ### Check coverage before a query
 
 Run `cued health` for compact JSON from the running daemon. It reports pending or failed
-projection and search work, account authentication, and the most recent finished sync
+projection and search work, account authentication, running or queued syncs, and the last finished sync
 or resume attempt (Unix milliseconds). Disabled accounts with retained messages are
-included as historical sources. A completed attempt does not guarantee full history.
+included as historical sources. `omittedAccounts` flags removed or malformed account
+records without listing their identifiers. A completed attempt does not guarantee full history.
 Use `cued doctor` for permission and helper checks.
 
-The experimental daemon runs up to two concurrent agent SQL queries in separate
+The daemon runs up to two concurrent agent SQL queries in separate
 read-only processes. A third concurrent read receives a busy error. Readers close
 after 15 seconds idle. Each query stops on client disconnect or after 30 seconds,
 whichever comes first. The CLI timeout defaults to 10 seconds. A timeout no longer
-replays the query locally.
+replays the query locally. SQL results above 4 MiB of compact UTF-8 JSON fail explicitly.
+Select fewer columns or paginate using a stable sort key.
+
+### Search PDFs on macOS
+
+Run `cued attachments fetch <attachment-id>` to cache and index an individual document,
+then `cued attachments search <words>`. The bundled app uses PDFKit for embedded text.
+Scanned images require OCR, which Cued does not perform. Use `--no-extract` to defer
+indexing until another fetch. An explicit fetch can recheck a cached Spotlight miss
+without downloading the document again.
 
 ### Verify the install
 

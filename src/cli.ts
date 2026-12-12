@@ -38,8 +38,8 @@ async function main(): Promise<void> {
       printJson(daemonResponse.result ?? null);
       return;
     }
-    const { openCuedDatabaseReadOnly } = await import("./db/database.js");
-    const db = openCuedDatabaseReadOnly();
+    const { openExistingCuedDatabase } = await import("./db/database.js");
+    const db = openExistingCuedDatabase(undefined, { readonly: true });
     try {
       printJson(db.executeReadOnlySql(query));
     } finally {

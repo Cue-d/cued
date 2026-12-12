@@ -20,7 +20,7 @@ import type { DaemonTelemetryQueue } from "../../telemetry/queue.js";
 import { fetchAttachment, listAttachments, searchAttachments } from "../attachments.js";
 import { buildPermissionStatus } from "../doctor.js";
 import { decodeHealth, HEALTH_QUERY } from "../health.js";
-import type { DaemonRequest, DaemonResponse } from "../ipc.js";
+import { type DaemonRequest, type DaemonResponse, onDaemonLine } from "../ipc.js";
 import { buildOnboardingSnapshot, transitionOnboarding } from "../onboarding.js";
 import { RunQueueService } from "../run-queue.js";
 import {
@@ -127,63 +127,45 @@ type DaemonRequestContext = {
 };
 
 function handleSocket(socket: Socket, context: DaemonRequestContext): void {
-  let buffer = "";
-
   const client = new AbortController();
   socket.once("close", () => client.abort());
   socket.on("error", handleSocketError);
 
-  socket.on("data", (chunk) => {
-    buffer += chunk.toString("utf8");
-
-    let newlineIndex = buffer.indexOf("\n");
-    while (newlineIndex >= 0) {
-      const line = buffer.slice(0, newlineIndex).trim();
-      buffer = buffer.slice(newlineIndex + 1);
-
-      if (line.length > 0) {
-        context.stallMonitor.noteActivity();
-        let request: DaemonRequest | null = null;
-        try {
-          request = JSON.parse(line) as DaemonRequest;
-        } catch {
-          writeResponse(socket, {
-            id: "unknown",
-            ok: false,
-            error: "Invalid JSON request",
-          });
-          newlineIndex = buffer.indexOf("\n");
-          continue;
-        }
-
-        if (request.command === "subscribe") {
-          context.subscribe(socket);
-          writeResponse(socket, { id: request.id, ok: true, result: { subscribed: true } });
-          newlineIndex = buffer.indexOf("\n");
-          continue;
-        }
-
-        if (request.command !== "ping") {
-          context.noteForegroundRequest();
-        }
-        // Only the synchronous part of a handler can stall the loop; that is what gets timed.
-        const dispatched = request;
-        void context.stallMonitor
-          .section(`request:${dispatched.command}`, () =>
-            dispatchRequest(context, dispatched, client.signal),
-          )
-          .then((response) => writeResponse(socket, response))
-          .catch((error) => {
-            writeResponse(socket, {
-              id: request?.id ?? "unknown",
-              ok: false,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-      }
-
-      newlineIndex = buffer.indexOf("\n");
+  onDaemonLine(socket, (line) => {
+    if (!line.trim()) return;
+    context.stallMonitor.noteActivity();
+    let request: DaemonRequest;
+    try {
+      request = JSON.parse(line) as DaemonRequest;
+    } catch {
+      writeResponse(socket, {
+        id: "unknown",
+        ok: false,
+        error: "Invalid JSON request",
+      });
+      return;
     }
+
+    if (request.command === "subscribe") {
+      context.subscribe(socket);
+      writeResponse(socket, { id: request.id, ok: true, result: { subscribed: true } });
+      return;
+    }
+
+    if (request.command !== "ping") {
+      context.noteForegroundRequest();
+    }
+    // Only the synchronous part of a handler can stall the loop; that is what gets timed.
+    void context.stallMonitor
+      .section(`request:${request.command}`, () => dispatchRequest(context, request, client.signal))
+      .then((response) => writeResponse(socket, response))
+      .catch((error) => {
+        writeResponse(socket, {
+          id: request.id,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
   });
 }
 

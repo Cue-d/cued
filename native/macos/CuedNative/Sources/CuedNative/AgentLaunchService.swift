@@ -254,9 +254,11 @@ enum AgentLaunchService {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
     let fileURL = directory.appendingPathComponent("cued-agent-\(UUID().uuidString).command")
+    // Use the same search path as the readiness probe, including the Node interpreter.
+    let path = shellEnvironment()["PATH"] ?? defaultShellPath("")
     let script = """
       #!/bin/zsh
-      \(command)
+      \(buildShellCommand(command, environment: ["PATH": path]))
       """
     try script.write(to: fileURL, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fileURL.path)

@@ -1,3 +1,23 @@
+import type { Readable } from "node:stream";
+
+// Let the stream decoder carry partial UTF-8 characters across socket reads.
+// An incomplete final line is never a complete request or response.
+export function onDaemonLine(stream: Readable, receive: (line: string) => void): void {
+  let buffer = "";
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk: string) => {
+    let start = 0;
+    let end = chunk.indexOf("\n");
+    while (end >= 0) {
+      receive(buffer + chunk.slice(start, end));
+      buffer = "";
+      start = end + 1;
+      end = chunk.indexOf("\n", start);
+    }
+    buffer += chunk.slice(start);
+  });
+}
+
 export type DaemonRequest =
   | { id: string; command: "ping" }
   // Keeps the connection open; the daemon then writes a DaemonEvent line whenever state the

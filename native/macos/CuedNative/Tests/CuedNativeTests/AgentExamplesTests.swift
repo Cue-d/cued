@@ -9,8 +9,18 @@ final class AgentExamplesTests: XCTestCase {
       XCTAssertTrue(example.prompt.contains("read-only queries through the local cued CLI"))
       XCTAssertTrue(example.prompt.contains("Do not send anything, change data, sync or repair Cued"))
       XCTAssertFalse(example.prompt.contains("repo"))
+      XCTAssertTrue(example.prompt.contains("cued health"))
+      XCTAssertTrue(example.prompt.contains("Never count drafts as replies"))
     }
     XCTAssertTrue(AgentExampleID.findFiles.prompt.contains("Do not download or open files"))
+  }
+
+  func testSkillInstallRequiresAnExplicitSuccess() {
+    XCTAssertNil(SkillInstallResponse.failure((0, #"{"ok":true}"#, "")))
+    XCTAssertEqual(SkillInstallResponse.failure((0, #"{"ok":false,"error":"missing npx"}"#, "")), "missing npx")
+    XCTAssertNotNil(SkillInstallResponse.failure((0, "", "")))
+    XCTAssertEqual(SkillInstallResponse.failure((1, #"{"ok":true}"#, "failed")), "failed")
+    XCTAssertNotNil(SkillInstallResponse.failure(nil))
   }
 
   func testQuestionsOnlyLaunchOnceLocalMessagesAreAvailable() {
