@@ -5,6 +5,7 @@ import process from "node:process";
 import { createLogger } from "../../core/logging.js";
 import type { AdapterPlatform } from "../../core/types/provider.js";
 import type { openCuedDatabase } from "../../db/database.js";
+import { isSqliteBusyError } from "../../db/sqlite-errors.js";
 import { DEFAULT_CALL_HISTORY_DB_PATH } from "../../platforms/imessage/call-history.js";
 import { DEFAULT_CHAT_DB_PATH } from "../../platforms/imessage/reader.js";
 import { resolveMacOSNativeBinary } from "../native-binary.js";
@@ -14,11 +15,7 @@ import {
   nextNativeWatcherRestart,
   shouldRunLocalWatcher as shouldRunLocalWatcherForState,
 } from "./local-watchers.js";
-import {
-  isSqliteBusyError,
-  TIMER_JOB_BUSY_RETRY_MS,
-  TIMER_JOB_BUSY_TIMEOUT_MS,
-} from "./settings.js";
+import { TIMER_JOB_BUSY_RETRY_MS, TIMER_JOB_BUSY_TIMEOUT_MS } from "./settings.js";
 
 const daemonLogger = createLogger("daemon");
 const nativeWatchLogger = createLogger("native-watch");

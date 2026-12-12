@@ -42,6 +42,7 @@ import {
   ThreadDbWorker,
 } from "../../db/db-worker.js";
 import { SqlReader } from "../../db/sql-reader.js";
+import { isSqliteBusyError } from "../../db/sqlite-errors.js";
 import { scheduleLegacyBrowserProfileCleanup } from "../../platforms/core/auth/legacy-browser-profiles.js";
 import {
   buildAdapterInvocationEnv,
@@ -134,7 +135,6 @@ import {
   getSyncContinueDelayMsForPlatform,
   getWhatsAppResyncPageBudget,
   INGEST_RUN_LEASE_MS,
-  isSqliteBusyError,
   LEGACY_BROWSER_PROFILE_CLEANUP_RETRY_MS,
   MENU_BAR_STATUS_EVENT_DEBOUNCE_MS,
   MENU_BAR_STATUS_EVENT_MIN_INTERVAL_MS,

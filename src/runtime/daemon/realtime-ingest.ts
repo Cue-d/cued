@@ -2,6 +2,7 @@ import { createLogger } from "../../core/logging.js";
 import type { AdapterPlatform, ProviderRawEventInput } from "../../core/types/provider.js";
 import { safeParseJsonRecord } from "../../db/codecs.js";
 import type { CuedDatabase } from "../../db/database.js";
+import { isSqliteBusyError } from "../../db/sqlite-errors.js";
 import type { DiscordRealtimeEventEnvelope } from "../../platforms/discord/realtime/session.js";
 import {
   buildDiscordContactEvent,
@@ -32,7 +33,7 @@ import { projectRealtimeRange } from "../projection/projector.js";
 import type { ProjectionMessageHookPayload } from "../projection/service.js";
 import { queueNativeTriggeredSync } from "./native-watchers.js";
 import { isInboundMessageEvent, withRawEventAcquisitionMode } from "./raw-events.js";
-import { isSqliteBusyError, now } from "./settings.js";
+import { now } from "./settings.js";
 import { buildWhatsAppRealtimeSnapshotFromEvent } from "./whatsapp-sync.js";
 
 const linkedInLogger = createLogger("linkedin");
