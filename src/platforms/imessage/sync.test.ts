@@ -288,6 +288,29 @@ describe("imessage worker loader resolution", () => {
     });
   });
 
+  it("records one observation time for the batch and preserves the reaction’s own date", () => {
+    const path = createSyntheticChatDb(2, { filteredRowIds: [2] });
+    const source = new DatabaseSync(path);
+    source.exec("UPDATE message SET associated_message_guid = 'message-1' WHERE ROWID = 2");
+    source.close();
+
+    const callHistoryPath = createSyntheticCallHistoryDb();
+    const startedAt = Date.now();
+    const { rawEvents } = buildIMessageSyncBundle({
+      path,
+      callHistoryPath,
+      repoRoot: createTempDir("cued-observed-"),
+      env: {},
+    });
+    const observed = rawEvents.map((event) => event.observedAt);
+    expect(new Set(observed).size).toBe(1);
+    expect(observed[0]).toBeGreaterThanOrEqual(startedAt);
+    expect(observed[0]).toBeLessThanOrEqual(Date.now());
+    const reaction = rawEvents.find((event) => event.entityKind === "reaction");
+    const occurredAt = Date.UTC(2001, 0, 1, 0, 0, 2);
+    expect(reaction).toMatchObject({ occurredAt, payload: { timestamp: occurredAt } });
+  });
+
   it("reconciles edits and unsends behind the cursor, including delayed old timestamps", () => {
     const path = createSyntheticChatDb(4, { attachmentRowIds: [1], filteredRowIds: [4] });
     const callHistoryPath = createSyntheticCallHistoryDb();

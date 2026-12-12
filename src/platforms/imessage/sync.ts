@@ -205,7 +205,8 @@ export function buildIMessageSyncBundle(options?: {
     batch.fetchedCount >= limit ||
     effectiveCallBatch.fetchedCount >= limit ||
     Boolean(batch.mutationHasMore);
-  const observedBase = Date.now();
+  // Source IDs and event timestamps describe the source, not elapsed time during this read.
+  const observedAt = Date.now();
 
   const sourceAccounts: SourceAccountInput[] = [
     { platform: "imessage", accountKey: "local", displayName: "Messages" },
@@ -224,7 +225,7 @@ export function buildIMessageSyncBundle(options?: {
       entityKind: "contact",
       eventKind: "observed",
       externalEntityId: String(handle.id),
-      observedAt: observedBase + handle.id,
+      observedAt,
       dedupeKey: dedupeKey(`imessage:contact:${handle.id}:${handle.identifier}`),
       payload: {
         sourceEntityKey: `imessage:${handle.identifier}`,
@@ -268,7 +269,7 @@ export function buildIMessageSyncBundle(options?: {
       entityKind: "conversation",
       eventKind: "observed",
       conversationExternalId: String(chat.id),
-      observedAt: observedBase + chat.id,
+      observedAt,
       dedupeKey: dedupeKey(`imessage:conversation:${chat.id}:${batch.cursor}`),
       payload: {
         sourceConversationKey: String(chat.id),
@@ -293,7 +294,7 @@ export function buildIMessageSyncBundle(options?: {
       externalEntityId: message.guid,
       conversationExternalId: String(message.chatId),
       occurredAt: message.timestamp * 1000,
-      observedAt: observedBase + message.id,
+      observedAt,
       dedupeKey: dedupeKey(
         message.editedAt || message.deletedAt
           ? `imessage:message:${message.guid}:${message.mutationStamp}:${message.text ?? ""}`
@@ -345,7 +346,7 @@ export function buildIMessageSyncBundle(options?: {
         externalEntityId: `${message.guid}:${reaction.reactorIdentifier}:${reaction.emoji}`,
         conversationExternalId: String(message.chatId),
         occurredAt: reaction.timestamp * 1000,
-        observedAt: observedBase + message.id + reaction.timestamp,
+        observedAt,
         dedupeKey: dedupeKey(
           `imessage:reaction:${message.guid}:${reaction.reactorIdentifier}:${reaction.emoji}:${reaction.timestamp}`,
         ),
@@ -373,7 +374,7 @@ export function buildIMessageSyncBundle(options?: {
         entityKind: "contact",
         eventKind: "observed",
         externalEntityId: call.remoteAddress ?? call.sourceCallKey,
-        observedAt: observedBase + call.pk,
+        observedAt,
         dedupeKey: dedupeKey(`imessage:call-contact:${call.remoteSourceKey}`),
         payload: {
           sourceEntityKey: call.remoteSourceKey,
@@ -406,7 +407,7 @@ export function buildIMessageSyncBundle(options?: {
         entityKind: "conversation",
         eventKind: "observed",
         conversationExternalId: call.sourceConversationKey,
-        observedAt: observedBase + call.pk,
+        observedAt,
         dedupeKey: dedupeKey(`imessage:call-conversation:${call.sourceConversationKey}`),
         payload: {
           sourceConversationKey: call.sourceConversationKey,
@@ -428,7 +429,7 @@ export function buildIMessageSyncBundle(options?: {
       externalEntityId: call.sourceCallKey,
       conversationExternalId: call.sourceConversationKey,
       occurredAt: call.startedAt,
-      observedAt: observedBase + call.pk,
+      observedAt,
       dedupeKey: dedupeKey(`imessage:call:${call.sourceCallKey}`),
       payload: {
         sourceCallKey: call.sourceCallKey,
