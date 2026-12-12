@@ -3,7 +3,7 @@
 set -euo pipefail
 shopt -s nullglob
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 APP_DISPLAY_NAME="Cued"
 APP_BUNDLE_NAME="${APP_DISPLAY_NAME}.app"
 APP_EXECUTABLE_NAME="CuedDaemon"
