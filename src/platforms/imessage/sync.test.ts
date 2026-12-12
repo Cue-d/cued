@@ -143,6 +143,8 @@ describe("imessage worker loader resolution", () => {
       "INSERT INTO message_attachment_join (message_id, attachment_id) VALUES (?, ?)",
     );
 
+    // Seed the fixture in one transaction to avoid a disk sync per row on CI.
+    db.exec("BEGIN");
     for (let index = 1; index <= messageCount; index += 1) {
       insertMessage.run(
         `message-${index}`,
@@ -179,6 +181,7 @@ describe("imessage worker loader resolution", () => {
       }
     }
 
+    db.exec("COMMIT");
     db.close();
     return dbPath;
   }
