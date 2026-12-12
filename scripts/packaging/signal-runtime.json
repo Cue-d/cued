@@ -1,6 +1,6 @@
 {
-  "signalVersion": "0.14.10",
-  "signalArchiveSha256": "706a57d9faae7525cf732936efdabf210146e3c83f9e8ae7e4e62f5946121c33",
+  "signalVersion": "0.14.11",
+  "signalArchiveSha256": "8653c5eb2b6ca7ba7561a198142b5534b7aa082460e4080afa2968948d969c77",
   "jreVersion": "25.0.5.1+2",
   "jreVersionLabel": "25.0.5.1_2",
   "jreRelease": "jdk-25.0.5.1%2B2",
