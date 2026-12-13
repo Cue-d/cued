@@ -1,7 +1,6 @@
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { normalizePhone, toE164 } from "../../core/utils/phone.js";
 import { extractTextFromAttributedBody } from "./attributed-body.js";
 import { normalizeChatDbHandleIdentifier } from "./handle-normalization.js";
 import type {
@@ -114,34 +113,6 @@ function getMessageText(text: string | null, attributedBody: Uint8Array | null):
   return text;
 }
 
-function buildHandleCandidates(identifier: string): string[] {
-  const trimmed = identifier.trim();
-  if (trimmed.length === 0) {
-    return [];
-  }
-  if (trimmed.includes("@")) {
-    return [trimmed.toLowerCase()];
-  }
-
-  const candidates = new Set<string>();
-  const normalized = normalizePhone(trimmed);
-  const e164 = toE164(trimmed);
-  candidates.add(trimmed);
-  if (normalized) {
-    candidates.add(normalized);
-    if (!normalized.startsWith("+")) {
-      candidates.add(`+${normalized}`);
-    }
-    if (normalized.length === 10) {
-      candidates.add(`+1${normalized}`);
-    }
-  }
-  if (e164) {
-    candidates.add(e164);
-  }
-  return [...candidates].filter((candidate) => candidate.length > 0);
-}
-
 export class IMessageReader {
   private readonly db: import("node:sqlite").DatabaseSync;
 
@@ -160,10 +131,6 @@ export class IMessageReader {
         }
       | undefined;
     return row?.max_rowid ?? 0;
-  }
-
-  findDirectChatIdByHandleIdentifier(identifier: string): number | null {
-    return this.findDirectChatIdByHandleCandidates(buildHandleCandidates(identifier));
   }
 
   findDirectChatIdByHandleCandidates(candidates: string[]): number | null {

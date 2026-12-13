@@ -472,26 +472,6 @@ export class SignalCliClient {
     this.configDir = options.configDir ?? getSignalConfigDir("default");
   }
 
-  getCliPath(): string {
-    return this.cliPath;
-  }
-
-  getAccount(): string {
-    return this.account;
-  }
-
-  getConfigDir(): string {
-    return this.configDir;
-  }
-
-  async getVersion(): Promise<SignalCliVersion | null> {
-    const { stdout, stderr } = await execFileAsync(this.cliPath, ["--version"], {
-      timeout: 10_000,
-      maxBuffer: 1024 * 1024,
-    });
-    return parseSignalCliVersion(`${stdout}\n${stderr}`);
-  }
-
   async listContacts(): Promise<SignalContact[]> {
     const { stdout } = await execFileAsync(
       this.cliPath,
