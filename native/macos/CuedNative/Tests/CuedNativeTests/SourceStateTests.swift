@@ -12,8 +12,37 @@ final class SourceStateTests: XCTestCase {
     }
     return SourceState(PlatformConfig(
       platform: "gmail", title: "Gmail", capability: capability, accounts: accounts,
-      placeholder: nil, supportsMultipleAccounts: true
+      placeholder: nil
     ))
+  }
+
+  func testOnlyGmailAndSlackUseTemporaryAccountKeys() throws {
+    for platform in platformOrder where isRequestablePlatform(platform) {
+      let placeholder = fallbackIntegration(for: platform)
+      let config = PlatformConfig(
+        platform: platform, title: platform, capability: placeholder.capability,
+        accounts: [], placeholder: placeholder
+      )
+      let key = try XCTUnwrap(config.newAccountKey())
+      if platform == "gmail" || platform == "slack" {
+        XCTAssertTrue(config.supportsMultipleAccounts)
+        XCTAssertTrue(key.hasPrefix("pending-\(platform)-"))
+        XCTAssertTrue(hidesAccountKey(platform: platform, accountKey: key))
+        XCTAssertFalse(hidesAccountKey(platform: platform, accountKey: "work"))
+        let pending = IntegrationStatus(
+          platform: platform, accountKey: key, displayName: nil, authState: "failed",
+          enabled: true, capability: placeholder.capability
+        )
+        let retry = PlatformConfig(
+          platform: platform, title: platform, capability: placeholder.capability,
+          accounts: [pending], placeholder: nil
+        )
+        XCTAssertNotEqual(try XCTUnwrap(retry.newAccountKey()), key)
+      } else {
+        XCTAssertFalse(config.supportsMultipleAccounts)
+        XCTAssertEqual(key, placeholder.accountKey)
+      }
+    }
   }
 
   func testMixedAccountsCannotHideAnIssue() {

@@ -164,7 +164,17 @@ public struct PlatformConfig: Identifiable {
   public let capability: CapabilityStatus
   public let accounts: [IntegrationStatus]
   public let placeholder: IntegrationStatus?
-  public let supportsMultipleAccounts: Bool
+  public var supportsMultipleAccounts: Bool { supportsAutomaticAccountDiscovery(platform) }
+
+  /// Gmail and Slack discover the permanent identity during sign-in.
+  func newAccountKey() -> String? {
+    guard supportsMultipleAccounts else { return knownAccounts.first?.accountKey }
+    var candidate: String
+    repeat {
+      candidate = "pending-\(platform)-\(UUID().uuidString.prefix(8).lowercased())"
+    } while accounts.contains { $0.accountKey == candidate }
+    return candidate
+  }
 
   public var id: String { platform }
 
@@ -192,29 +202,13 @@ public struct PlatformConfig: Identifiable {
     title: String,
     capability: CapabilityStatus,
     accounts: [IntegrationStatus],
-    placeholder: IntegrationStatus?,
-    supportsMultipleAccounts: Bool
+    placeholder: IntegrationStatus?
   ) {
     self.platform = platform
     self.title = title
     self.capability = capability
     self.accounts = accounts
     self.placeholder = placeholder
-    self.supportsMultipleAccounts = supportsMultipleAccounts
-  }
-}
-
-public struct AddAccountPrompt: Identifiable {
-  public let platform: String
-  public let platformTitle: String
-  public let suggestedAccountKey: String
-
-  public var id: String { platform }
-
-  public init(platform: String, platformTitle: String, suggestedAccountKey: String) {
-    self.platform = platform
-    self.platformTitle = platformTitle
-    self.suggestedAccountKey = suggestedAccountKey
   }
 }
 
@@ -388,29 +382,6 @@ public final class RootViewModel: ObservableObject {
     agentLaunchFeedback = nil
   }
 
-  public func suggestedAccountKey(for platform: String) -> String {
-    if supportsAutomaticAccountDiscovery(platform) {
-      return pendingAccountKey(
-        for: platform,
-        existing: Set(configuration(for: platform)?.accounts.map(\.accountKey) ?? [])
-      )
-    }
-
-    let existing = Set(configuration(for: platform)?.accounts.map(\.accountKey) ?? [])
-    if !existing.contains("default") {
-      return "default"
-    }
-
-    let base = accountNoun(for: platform)
-    var index = 2
-    var candidate = "\(base)-\(index)"
-    while existing.contains(candidate) {
-      index += 1
-      candidate = "\(base)-\(index)"
-    }
-    return candidate
-  }
-
   private func buildPermissionStatuses(
     _ permissions: [PermissionStatus]
   ) -> [PermissionStatus] {
@@ -461,8 +432,7 @@ public final class RootViewModel: ObservableObject {
           title: platformTitle(platform, fallback: base.displayName),
           capability: capability,
           accounts: accounts,
-          placeholder: placeholder,
-          supportsMultipleAccounts: supportsMultipleAccounts(platform)
+          placeholder: placeholder
         )
       )
     }

@@ -61,15 +61,9 @@ public struct SignInBrowserStatus: Decodable, Equatable, Sendable {
       return "Preparing the sign-in window"
     }
   }
-
-  func matches(platform: String, accountKey: String) -> Bool {
-    self.platform == platform && self.accountKey == accountKey
-  }
 }
 
 extension RootView {
-  /// Progress shown under an account that is waiting for its sign-in window. The account row's
-  /// own Cancel button stops it, download included.
   func signInBrowserProgress(_ status: SignInBrowserStatus) -> some View {
     VStack(alignment: .leading, spacing: 6) {
       if let fraction = status.fractionComplete {

@@ -30,8 +30,11 @@ extension RootView {
             .font(.callout)
         } else if config.supportsMultipleAccounts || accounts.isEmpty {
           let noun = accountNoun(for: config.platform)
-          Button(accounts.isEmpty ? "Connect" : "Add \(noun)") { addAccount(config) }
-            .disabled(signInPending)
+          Button(accounts.isEmpty ? "Connect" : "Add \(noun)") {
+            guard let key = config.newAccountKey() else { return }
+            onConnectIntegration(config.platform, key)
+          }
+          .disabled(signInPending)
         }
       }
 
@@ -59,21 +62,6 @@ extension RootView {
           signInBrowserProgress(status).padding(.leading, 46)
         }
       }
-    }
-  }
-
-  private func addAccount(_ config: PlatformConfig) {
-    if !config.supportsMultipleAccounts {
-      guard let account = config.placeholder ?? config.accounts.first else { return }
-      onConnectIntegration(account.platform, account.accountKey)
-    } else if supportsAutomaticAccountDiscovery(config.platform) {
-      onConnectIntegration(config.platform, viewModel.suggestedAccountKey(for: config.platform))
-    } else {
-      addAccountPrompt = AddAccountPrompt(
-        platform: config.platform,
-        platformTitle: config.title,
-        suggestedAccountKey: viewModel.suggestedAccountKey(for: config.platform)
-      )
     }
   }
 
@@ -152,10 +140,7 @@ extension RootView {
     if let title, !title.isEmpty {
       return title
     }
-    if !hidesAccountKey(platform: integration.platform, accountKey: integration.accountKey) {
-      return integration.accountKey
-    }
-    return fallbackAccountTitle(for: configuration.platform, authState: integration.authState)
+    return integration.accountKey
   }
 
   func dataSummary(_ integration: IntegrationStatus) -> String? {
