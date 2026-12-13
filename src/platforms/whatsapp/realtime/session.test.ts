@@ -360,6 +360,7 @@ describe("whatsapp realtime", () => {
         },
       ],
     );
+    expect(supervisor.getStatuses()).toMatchObject([{ platform: "whatsapp", state: "degraded" }]);
     const first = supervisor.waitForConnected("default", 100);
     const second = supervisor.waitForConnected("default", 100);
     expect(spawnMock).not.toHaveBeenCalled();
@@ -375,6 +376,33 @@ describe("whatsapp realtime", () => {
     await supervisor.waitForConnected("default", 100);
     expect(recover).toHaveBeenCalledTimes(2);
     supervisor.stopAll();
+  });
+
+  it("cancels missing-session waits even if recovery finishes after shutdown", async () => {
+    vi.useFakeTimers();
+    const supervisor = new WhatsAppRealtimeSupervisor();
+    const waiting = supervisor.waitForConnected("missing", 60_000);
+    await Promise.resolve();
+    const recovering = supervisor.waitForConnected("other", 60_000);
+    supervisor.stopAll();
+    await expect(Promise.all([waiting, recovering])).resolves.toEqual([null, null]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["remove", "shutdown"])("resolves outstanding connection waits on %s", async (reason) => {
+    vi.useFakeTimers();
+    spawnMock.mockReturnValue(new MockChild());
+    const supervisor = new WhatsAppRealtimeSupervisor();
+    supervisor.reconcile([
+      { accountKey: "default", helperPath: "/tmp/helper", storeDir: "/tmp/store" },
+    ]);
+    const waiting = supervisor.waitForConnected("default", 60_000);
+    if (reason === "remove") {
+      supervisor.reconcile([]);
+    } else {
+      supervisor.stopAll();
+    }
+    await expect(waiting).resolves.toBeNull();
   });
 
   it("starts and stops managed sessions through the supervisor", async () => {

@@ -1,3 +1,4 @@
+import { type RealtimeCallbacks, RealtimeSupervisor } from "../../core/realtime-supervisor.js";
 import { DiscordApiClient, isDiscordAuthInvalidationError } from "../api/client.js";
 import {
   type DiscordChannel,
@@ -79,19 +80,11 @@ interface DiscordRealtimeSessionOptions extends DiscordRealtimeSupervisorSession
   onAuthInvalidated?: (status: DiscordRealtimeStatus, reason: string) => void;
 }
 
-interface DiscordRealtimeSupervisorOptions {
+interface DiscordRealtimeSupervisorOptions extends RealtimeCallbacks<DiscordRealtimeStatus> {
   createSession?: (input: DiscordRealtimeSupervisorSessionInput) => DiscordRealtimeSessionLike;
   onEvent?: (accountKey: string, event: DiscordRealtimeEventEnvelope) => void;
-  onConnected?: (accountKey: string, status: DiscordRealtimeStatus, reconnected: boolean) => void;
-  onDisconnected?: (accountKey: string, status: DiscordRealtimeStatus) => void;
-  onStatusChange?: (accountKey: string, status: DiscordRealtimeStatus) => void;
   onAuthInvalidated?: (accountKey: string, status: DiscordRealtimeStatus, reason: string) => void;
 }
-
-type ManagedDiscordSession = {
-  desired: DiscordRealtimeSupervisorSessionInput;
-  session: DiscordRealtimeSessionLike;
-};
 
 function now(): number {
   return Date.now();
@@ -406,99 +399,28 @@ function compareDiscordMessagesAscending(
   return aId < bId ? -1 : 1;
 }
 
-export class DiscordRealtimeSupervisor {
-  private readonly createSession: (
-    input: DiscordRealtimeSupervisorSessionInput,
-  ) => DiscordRealtimeSessionLike;
-  private readonly onEvent?: DiscordRealtimeSupervisorOptions["onEvent"];
-  private readonly onConnected?: DiscordRealtimeSupervisorOptions["onConnected"];
-  private readonly onDisconnected?: DiscordRealtimeSupervisorOptions["onDisconnected"];
-  private readonly onStatusChange?: DiscordRealtimeSupervisorOptions["onStatusChange"];
-  private readonly onAuthInvalidated?: DiscordRealtimeSupervisorOptions["onAuthInvalidated"];
-  private readonly sessions = new Map<string, ManagedDiscordSession>();
-  private readonly degradedStatuses = new Map<string, DiscordRealtimeStatus>();
-
+export class DiscordRealtimeSupervisor extends RealtimeSupervisor<
+  DiscordRealtimeSupervisorSessionInput,
+  DiscordRealtimeStatus,
+  DiscordRealtimeSessionLike
+> {
   constructor(options: DiscordRealtimeSupervisorOptions = {}) {
-    this.onEvent = options.onEvent;
-    this.onConnected = options.onConnected;
-    this.onDisconnected = options.onDisconnected;
-    this.onStatusChange = options.onStatusChange;
-    this.onAuthInvalidated = options.onAuthInvalidated;
-    this.createSession =
-      options.createSession ??
-      ((input) =>
-        new DiscordRealtimeSession({
-          ...input,
-          onEvent: (accountKey, event) => this.onEvent?.(accountKey, event),
-          onConnected: (status, reconnected) =>
-            this.onConnected?.(input.accountKey, status, reconnected),
-          onDisconnected: (status) => this.onDisconnected?.(input.accountKey, status),
-          onStatusChange: (status) => {
-            this.degradedStatuses.delete(input.accountKey);
-            this.onStatusChange?.(input.accountKey, status);
-          },
-          onAuthInvalidated: (status, reason) => {
-            this.degradedStatuses.delete(input.accountKey);
-            this.onAuthInvalidated?.(input.accountKey, status, reason);
-          },
-        }));
-  }
-
-  reconcile(
-    desiredInputs: DiscordRealtimeSupervisorSessionInput[],
-    degradedInputs?: Array<Omit<DiscordRealtimeStatus, "platform">>,
-  ): void {
-    const desiredByKey = new Map(desiredInputs.map((input) => [input.accountKey, input]));
-    for (const [accountKey, existing] of this.sessions) {
-      const desired = desiredByKey.get(accountKey);
-      if (!desired || !sameDesiredSession(existing.desired, desired)) {
-        existing.session.stop();
-        this.sessions.delete(accountKey);
-      }
-    }
-
-    for (const desired of desiredInputs) {
-      const existing = this.sessions.get(desired.accountKey);
-      if (existing) {
-        this.degradedStatuses.delete(desired.accountKey);
-        const status = existing.session.getStatus();
-        if (status.state === "stopped" || status.state === "degraded") {
-          existing.session.start();
-        }
-        continue;
-      }
-
-      const session = this.createSession(desired);
-      this.sessions.set(desired.accountKey, { desired, session });
-      session.start();
-    }
-
-    this.degradedStatuses.clear();
-    for (const degraded of degradedInputs ?? []) {
-      this.degradedStatuses.set(degraded.accountKey, {
-        platform: "discord",
-        ...degraded,
-      });
-    }
-  }
-
-  stopAll(): void {
-    for (const managed of this.sessions.values()) {
-      managed.session.stop();
-    }
-    this.sessions.clear();
-    this.degradedStatuses.clear();
-  }
-
-  getSession(accountKey: string): DiscordRealtimeSessionLike | null {
-    return this.sessions.get(accountKey)?.session ?? null;
-  }
-
-  getStatuses(): DiscordRealtimeStatus[] {
-    return [
-      ...[...this.sessions.values()].map((managed) => managed.session.getStatus()),
-      ...this.degradedStatuses.values(),
-    ].sort((left, right) => left.accountKey.localeCompare(right.accountKey));
+    super({
+      sameInput: sameDesiredSession,
+      degradedStatus: (status) => ({ platform: "discord", ...status }),
+      createSession:
+        options.createSession ??
+        ((input) =>
+          new DiscordRealtimeSession({
+            ...input,
+            ...this.sessionCallbacks(input.accountKey, options),
+            onEvent: options.onEvent,
+            onAuthInvalidated: (status, reason) => {
+              this.degradedStatuses.delete(input.accountKey);
+              options.onAuthInvalidated?.(input.accountKey, status, reason);
+            },
+          })),
+    });
   }
 }
 

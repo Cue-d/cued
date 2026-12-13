@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface, type Interface as ReadLineInterface } from "node:readline";
 import { createLogger } from "../../../core/logging.js";
+import { type RealtimeCallbacks, RealtimeSupervisor } from "../../core/realtime-supervisor.js";
 import { type SignalReceivedMessage, toSignalMessage } from "../cli/client.js";
 
 const DEFAULT_RECONNECT_BASE_MS = 1_000;
@@ -62,12 +63,9 @@ export interface SignalRealtimeSupervisorSessionInput {
   configDir: string;
 }
 
-interface SignalRealtimeSupervisorOptions {
+interface SignalRealtimeSupervisorOptions extends RealtimeCallbacks<SignalRealtimeStatus> {
   createSession?: (input: SignalRealtimeSupervisorSessionInput) => SignalRealtimeSessionLike;
   onMessage?: (accountKey: string, message: SignalReceivedMessage) => void;
-  onConnected?: (accountKey: string, status: SignalRealtimeStatus, reconnected: boolean) => void;
-  onDisconnected?: (accountKey: string, status: SignalRealtimeStatus) => void;
-  onStatusChange?: (accountKey: string, status: SignalRealtimeStatus) => void;
 }
 
 export function parseSignalJsonRpcLine(line: string): SignalJsonRpcMessage | null {
@@ -374,124 +372,44 @@ export class SignalRealtimeSession implements SignalRealtimeSessionLike {
   }
 }
 
-type ManagedSignalSession = {
-  desired: SignalRealtimeSupervisorSessionInput;
-  session: SignalRealtimeSessionLike;
-};
-
-export class SignalRealtimeSupervisor {
-  private readonly createSession: (
-    input: SignalRealtimeSupervisorSessionInput,
-  ) => SignalRealtimeSessionLike;
-  private readonly onMessage?: SignalRealtimeSupervisorOptions["onMessage"];
-  private readonly onConnected?: SignalRealtimeSupervisorOptions["onConnected"];
-  private readonly onDisconnected?: SignalRealtimeSupervisorOptions["onDisconnected"];
-  private readonly onStatusChange?: SignalRealtimeSupervisorOptions["onStatusChange"];
-  private readonly sessions = new Map<string, ManagedSignalSession>();
-  private readonly degradedStatuses = new Map<string, SignalRealtimeStatus>();
+export class SignalRealtimeSupervisor extends RealtimeSupervisor<
+  SignalRealtimeSupervisorSessionInput,
+  SignalRealtimeStatus,
+  SignalRealtimeSessionLike
+> {
   constructor(options: SignalRealtimeSupervisorOptions = {}) {
-    this.onMessage = options.onMessage;
-    this.onConnected = options.onConnected;
-    this.onDisconnected = options.onDisconnected;
-    this.onStatusChange = options.onStatusChange;
-    this.createSession =
-      options.createSession ??
-      ((input) =>
-        new SignalRealtimeSession({
-          ...input,
-          onMessage: (message) => this.onMessage?.(input.accountKey, message),
-          onConnected: (status, reconnected) => {
-            this.onConnected?.(input.accountKey, status, reconnected);
-          },
-          onDisconnected: (status) => {
-            this.onDisconnected?.(input.accountKey, status);
-          },
-          onStatusChange: (status) => {
-            this.degradedStatuses.delete(input.accountKey);
-            this.onStatusChange?.(input.accountKey, status);
-          },
-        }));
-  }
-
-  reconcile(
-    desiredInputs: SignalRealtimeSupervisorSessionInput[],
-    degradedInputs?: Array<Omit<SignalRealtimeStatus, "platform">>,
-  ): void {
-    const desiredByKey = new Map(desiredInputs.map((input) => [input.accountKey, input]));
-
-    for (const [accountKey, managed] of this.sessions) {
-      const desired = desiredByKey.get(accountKey);
-      if (!desired || !this.sameDesiredSession(managed.desired, desired)) {
-        managed.session.stop();
-        this.sessions.delete(accountKey);
-      }
-    }
-
-    for (const desired of desiredInputs) {
-      const existing = this.sessions.get(desired.accountKey);
-      if (existing) {
-        this.degradedStatuses.delete(desired.accountKey);
-        const status = existing.session.getStatus();
-        if (status.state === "stopped" || status.state === "degraded") {
-          existing.session.start();
-        }
-        continue;
-      }
-
-      const session = this.createSession(desired);
-      this.sessions.set(desired.accountKey, {
-        desired,
-        session,
-      });
-      session.start();
-    }
-
-    this.degradedStatuses.clear();
-    for (const degraded of degradedInputs ?? []) {
-      this.degradedStatuses.set(degraded.accountKey, {
-        platform: "signal",
-        ...degraded,
-      });
-    }
-  }
-
-  stopAll(): void {
-    for (const managed of this.sessions.values()) {
-      managed.session.stop();
-    }
-    this.sessions.clear();
-    this.degradedStatuses.clear();
-  }
-
-  getStatuses(): SignalRealtimeStatus[] {
-    return [
-      ...[...this.sessions.values()].map((managed) => managed.session.getStatus()),
-      ...this.degradedStatuses.values(),
-    ].sort((left, right) => left.accountKey.localeCompare(right.accountKey));
-  }
-
-  getSession(accountKey: string): SignalRealtimeSessionLike | null {
-    return this.sessions.get(accountKey)?.session ?? null;
+    super({
+      sameInput: sameDesiredSession,
+      degradedStatus: (status) => ({ platform: "signal", ...status }),
+      createSession:
+        options.createSession ??
+        ((input) =>
+          new SignalRealtimeSession({
+            ...input,
+            ...this.sessionCallbacks(input.accountKey, options),
+            onMessage: (message) => options.onMessage?.(input.accountKey, message),
+          })),
+    });
   }
 
   async stopSession(accountKey: string): Promise<void> {
-    const session = this.sessions.get(accountKey)?.session;
+    const session = this.getSession(accountKey);
     if (!session) {
       return;
     }
 
     await session.stopAndWait();
   }
+}
 
-  private sameDesiredSession(
-    left: SignalRealtimeSupervisorSessionInput,
-    right: SignalRealtimeSupervisorSessionInput,
-  ): boolean {
-    return (
-      left.account === right.account &&
-      left.accountKey === right.accountKey &&
-      left.cliPath === right.cliPath &&
-      left.configDir === right.configDir
-    );
-  }
+function sameDesiredSession(
+  left: SignalRealtimeSupervisorSessionInput,
+  right: SignalRealtimeSupervisorSessionInput,
+): boolean {
+  return (
+    left.account === right.account &&
+    left.accountKey === right.accountKey &&
+    left.cliPath === right.cliPath &&
+    left.configDir === right.configDir
+  );
 }
