@@ -145,10 +145,7 @@ if [[ "$shipped_packages" != "better-sqlite3-multiple-ciphers bindings file-uri-
   exit 1
 fi
 
-if [[ ! -f "$RUNTIME_PATH/node_modules/better-sqlite3-multiple-ciphers/build/Release/better_sqlite3.node" ]]; then
-  echo "Bundled runtime is missing the better-sqlite3 native addon" >&2
-  exit 1
-fi
+bash "$ROOT_DIR/scripts/check-packaged-sqlite.sh" "$APP_BUNDLE"
 
 if find "$RUNTIME_PATH" \( -type l -o -name '*.d.ts' -o -name '*.map' -o -name '*.ts' \) | grep -q .; then
   echo "Bundled runtime contains symlinks, TypeScript sources, declarations or source maps" >&2

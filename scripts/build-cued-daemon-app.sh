@@ -350,5 +350,6 @@ cp "$CUED_MARK_SOURCE" "$RESOURCES_DIR/cued-mark.png"
 
 # Sign the assembled app bundle so LaunchServices accepts it as an app.
 sign_app_bundle
+bash "$ROOT_DIR/scripts/check-packaged-sqlite.sh" "$APP_BUNDLE"
 
 echo "$APP_BUNDLE"
