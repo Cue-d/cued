@@ -14,6 +14,7 @@ public func saveOnboardingPage(_ page: Int) {
 }
 
 public struct RootView: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject var viewModel: RootViewModel
 
   let onRefresh: () -> Void
@@ -63,22 +64,37 @@ public struct RootView: View {
 
   public var body: some View {
     VStack(spacing: 0) {
-      GeometryReader { geo in
-        HStack(spacing: 0) {
-          ForEach(0..<viewModel.pageCount, id: \.self) { pageIndex in
-            page(for: pageIndex)
-              .frame(width: viewModel.pageWidth, height: geo.size.height)
+      if !viewModel.isOnboarding {
+        HStack(spacing: 14) {
+          Picker("Section", selection: $viewModel.currentPage) {
+            ForEach([RootPage.application, .platforms, .useCases, .permissions], id: \.rawValue) { item in
+              Text(item.title).tag(item.rawValue)
+            }
           }
+          .labelsHidden()
+          .pickerStyle(.segmented)
+          Button(action: onRefresh) {
+            Label("Refresh status", systemImage: "arrow.clockwise")
+              .labelStyle(.iconOnly)
+          }
+          .disabled(viewModel.isRefreshing)
+          .keyboardShortcut("r")
+          .help("Refresh status")
         }
-        .offset(x: CGFloat(-viewModel.currentPage) * viewModel.pageWidth)
-        .animation(
-          .interactiveSpring(response: 0.5, dampingFraction: 0.86, blendDuration: 0.25),
-          value: viewModel.currentPage
-        )
-        .clipped()
+        .padding(.horizontal, 28)
+        .padding(.top, 24)
+        .padding(.bottom, 12)
+        Divider()
       }
 
-      navigationFooter
+      page(for: viewModel.currentPage)
+        .id(viewModel.currentPage)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .transition(reduceMotion ? .identity : .opacity)
+
+      if viewModel.isOnboarding {
+        navigationFooter
+      }
     }
     .frame(width: viewModel.pageWidth, height: RootViewModel.windowHeight)
     .background(Color(NSColor.windowBackgroundColor))
@@ -106,7 +122,7 @@ public struct RootView: View {
       }
     }
     .onChange(of: viewModel.currentPage) { page in
-      saveOnboardingPage(page)
+      if viewModel.isOnboarding { saveOnboardingPage(page) }
       guard rootPage(for: page) != .permissions else {
         return
       }
@@ -277,9 +293,8 @@ public struct RootView: View {
       }
       .frame(maxWidth: .infinity, alignment: .top)
       .padding(.top, 24)
-      .padding(.bottom, 88)
+      .padding(.bottom, 24)
     }
-    .scrollIndicators(.never)
     .padding(.horizontal, 28)
     .frame(width: viewModel.pageWidth, alignment: .top)
   }
@@ -296,8 +311,8 @@ public struct RootView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
       RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .fill(Color(NSColor.controlBackgroundColor))
-        .shadow(color: .black.opacity(0.06), radius: 8, y: 3)
+        .fill(Color.primary.opacity(0.035))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.09)))
     )
   }
 }

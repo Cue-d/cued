@@ -10,7 +10,7 @@ extension RootView {
     )
     let targets = readyExampleTargets(viewModel.agentTargetStatuses)
     return pageContainer {
-      Text("Ask your first question")
+      Text(viewModel.isOnboarding ? "Ask your first question" : "Ask your agent")
         .font(.largeTitle.weight(.semibold))
 
       exampleStatus(availability)

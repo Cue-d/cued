@@ -463,31 +463,28 @@ struct AppStatusSnapshot {
   let messageBreakdown: [AppPlatformMessageCount]
   let integrations: [AppIntegrationStatus]
   let setupCompletedVersion: String?
-  let installedAppVersion: String?
   let updateSummary: AppUpdateSummary?
 }
 
 enum LaunchPresentation: Equatable {
+  case permissions
   case none
   case onboarding(forceActivePermissionRefresh: Bool, initialPage: Int)
 }
 
 func launchPresentationForCuedOpen(
   onboardingCompletedVersion: String?,
-  currentVersion: String?,
   hasPermissionRelaunchSetupIntent: Bool,
   savedOnboardingPage: Int,
   permissionsPage: Int
 ) -> LaunchPresentation {
-  if hasPermissionRelaunchSetupIntent {
-    return .onboarding(forceActivePermissionRefresh: true, initialPage: permissionsPage)
+  if onboardingCompletedVersion?.isEmpty == false {
+    return hasPermissionRelaunchSetupIntent ? .permissions : .none
   }
-
-  guard onboardingCompletedVersion == currentVersion else {
-    return .onboarding(forceActivePermissionRefresh: false, initialPage: savedOnboardingPage)
-  }
-
-  return .none
+  return .onboarding(
+    forceActivePermissionRefresh: hasPermissionRelaunchSetupIntent,
+    initialPage: hasPermissionRelaunchSetupIntent ? permissionsPage : savedOnboardingPage
+  )
 }
 
 final class AppStatusStore: @unchecked Sendable {
@@ -524,7 +521,6 @@ final class AppStatusStore: @unchecked Sendable {
       messageBreakdown: mergeMessageBreakdown([], integrations: integrations),
       integrations: integrations,
       setupCompletedVersion: nil,
-      installedAppVersion: nil,
       updateSummary: nil
     )
   }
@@ -587,7 +583,6 @@ final class AppStatusStore: @unchecked Sendable {
       messageBreakdown: parseMessageBreakdown(overview["messageBreakdown"]),
       integrations: mergeLiveLocalIntegrations(integrations),
       setupCompletedVersion: stringValue(install["onboardingCompletedVersion"]),
-      installedAppVersion: stringValue(install["installedAppVersion"]),
       updateSummary: parseUpdateSummary(update)
     )
   }
@@ -1315,7 +1310,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
   }
 
   @objc private func openRootWindow() {
-    presentCuedOpen(defaultToLastPageWhenComplete: false)
+    presentCuedOpen()
   }
 
   @objc private func toggleDaemon() {
@@ -1391,21 +1386,22 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
 
   private func presentCuedOpen(
     showWhenComplete: Bool = true,
-    forceActivePermissionRefreshWhenComplete: Bool = false,
-    defaultToLastPageWhenComplete: Bool = true
+    forceActivePermissionRefreshWhenComplete: Bool = false
   ) {
     let snapshot = statusStore.readSnapshot()
-    let currentVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-      ?? snapshot.installedAppVersion
     let presentation = launchPresentationForCuedOpen(
       onboardingCompletedVersion: snapshot.setupCompletedVersion,
-      currentVersion: currentVersion,
       hasPermissionRelaunchSetupIntent: consumePermissionRelaunchSetupIntent(),
       savedOnboardingPage: savedOnboardingPage(maxPage: RootPage.allCases.count - 1),
       permissionsPage: RootPage.permissions.rawValue
     )
 
     switch presentation {
+    case .permissions:
+      rootWindowController.showAndRefresh(
+        forceActivePermissionRefresh: true,
+        initialPage: RootPage.permissions.rawValue
+      )
     case let .onboarding(forceActivePermissionRefresh, initialPage):
       rootWindowController.showOnboarding(
         forceActivePermissionRefresh: forceActivePermissionRefresh,
@@ -1417,8 +1413,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
         return
       }
       rootWindowController.showAndRefresh(
-        forceActivePermissionRefresh: forceActivePermissionRefreshWhenComplete,
-        defaultToLastPage: defaultToLastPageWhenComplete
+        forceActivePermissionRefresh: forceActivePermissionRefreshWhenComplete
       )
     }
   }

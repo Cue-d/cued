@@ -66,6 +66,7 @@ public enum Preview {
     try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
     let url = outputDirectory.appendingPathComponent(previewCase.fileName)
     let viewModel = makeViewModel(for: previewCase)
+    viewModel.isOnboarding = previewCase.name != "application-home"
     viewModel.currentPage = previewCase.page
 
     let view = RootView(
@@ -132,7 +133,7 @@ private struct PreviewFixture {
 
   var permissions: [PermissionStatus] {
     switch name {
-    case "permissions-granted", "platforms-mixed", "platforms-browser-download", "use-cases", "use-cases-no-agent",
+    case "application-home", "permissions-granted", "platforms-mixed", "platforms-browser-download", "use-cases", "use-cases-no-agent",
       "platforms-browser-failed":
       return [
         permission("contacts", "granted", "Contacts access is granted", ["--contacts"]),
@@ -207,7 +208,7 @@ private struct PreviewFixture {
         contacts: 2_319,
         phoneCalls: 214,
         pendingProjectionEvents: 0,
-        source: "menu_bar_cache"
+        source: "database"
       )
     default:
       return RelationshipSummary()
