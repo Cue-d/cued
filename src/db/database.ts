@@ -2624,45 +2624,6 @@ export class CuedDatabase {
     }>;
   }
 
-  failInProgressRuns(errorMessage: string): number {
-    return this.writeTransaction((tx) => {
-      const stuckRuns = tx
-        .select({
-          id: syncRuns.id,
-        })
-        .from(syncRuns)
-        .where(sql`${syncRuns.status} IN ('ingesting', 'projecting')`)
-        .all();
-
-      if (stuckRuns.length === 0) {
-        return 0;
-      }
-
-      const finishedAt = now();
-      for (const run of stuckRuns) {
-        tx.update(syncRuns)
-          .set({
-            status: "failed",
-            finishedAt,
-          })
-          .where(eq(syncRuns.id, run.id))
-          .run();
-
-        tx.insert(syncRunErrors)
-          .values({
-            id: randomUUID(),
-            syncRunId: run.id,
-            errorMessage,
-            detailsJson: null,
-            createdAt: finishedAt,
-          })
-          .run();
-      }
-
-      return stuckRuns.length;
-    });
-  }
-
   recoverInProgressRuns(errorCode = "daemon_recovered"): number {
     const timestamp = now();
     const result = this.db
@@ -2890,22 +2851,6 @@ export class CuedDatabase {
     );
   }
 
-  hasQueuedOrActiveProjectionRun(): boolean {
-    return Boolean(
-      this.db
-        .select({ id: syncRuns.id })
-        .from(syncRuns)
-        .where(
-          and(
-            inArray(syncRuns.runType, ["project", "rebuild"]),
-            sql`${syncRuns.status} IN ('queued', 'projecting')`,
-          ),
-        )
-        .limit(1)
-        .get(),
-    );
-  }
-
   listCheckpointPlatforms(): string[] {
     return this.db
       .selectDistinct({ platform: syncCheckpoints.platform })
@@ -3120,21 +3065,6 @@ export class CuedDatabase {
       );
     }
     return and(...predicates);
-  }
-
-  updateRunStatus(runId: string, status: SyncRunStatus, details?: unknown): void {
-    const values: {
-      status: SyncRunStatus;
-      detailsJson?: string | null;
-    } =
-      details === undefined
-        ? { status }
-        : {
-            status,
-            detailsJson: safeStringifyJson(details),
-          };
-
-    this.db.update(syncRuns).set(values).where(eq(syncRuns.id, runId)).run();
   }
 
   updateRunProgress(
@@ -3778,37 +3708,6 @@ export class CuedDatabase {
     }>;
   }
 
-  getRawEventRowIdRange(
-    platform: Platform,
-    accountKey?: string,
-  ): { minRowId: number; maxRowId: number } | null {
-    const clauses = ["platform = ?"];
-    const params: Array<string> = [platform];
-    if (accountKey) {
-      clauses.push("account_key = ?");
-      params.push(accountKey);
-    }
-
-    const row = this.sqlite
-      .prepare(
-        `
-        SELECT MIN(rowid) AS min_rowid, MAX(rowid) AS max_rowid
-        FROM raw_events
-        WHERE ${clauses.join(" AND ")}
-      `,
-      )
-      .get(...params) as { min_rowid: number | null; max_rowid: number | null } | undefined;
-
-    if (!row?.min_rowid || !row?.max_rowid) {
-      return null;
-    }
-
-    return {
-      minRowId: row.min_rowid,
-      maxRowId: row.max_rowid,
-    };
-  }
-
   listRawEventsInRange(
     startRowId: number,
     endRowId: number,
@@ -3939,28 +3838,6 @@ export class CuedDatabase {
       conversationName: this.sqlite.prepare("SELECT name AS value FROM conversations WHERE id = ?"),
     };
     return this.projectionCacheStatementsValue;
-  }
-
-  listMessageMap(): Array<{
-    platform: Platform;
-    account_key: string;
-    platform_message_id: string;
-    message_id: string;
-  }> {
-    return this.db
-      .select({
-        platform: messages.platform,
-        account_key: messages.accountKey,
-        platform_message_id: messages.platformMessageId,
-        message_id: messages.id,
-      })
-      .from(messages)
-      .all() as Array<{
-      platform: Platform;
-      account_key: string;
-      platform_message_id: string;
-      message_id: string;
-    }>;
   }
 
   clearProjectedState(): void {
