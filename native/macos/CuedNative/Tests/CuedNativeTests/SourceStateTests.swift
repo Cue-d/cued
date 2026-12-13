@@ -26,6 +26,20 @@ final class SourceStateTests: XCTestCase {
     XCTAssertEqual(state([ready, ("failed", true), paused]), .attention)
   }
 
+  @MainActor
+  func testCommandCompletionDoesNotRequireASnapshotChange() {
+    let model = RootViewModel()
+    XCTAssertTrue(model.beginAccountChange(platform: "gmail", account: "a"))
+    XCTAssertFalse(model.beginAccountChange(platform: "gmail", account: "b"))
+    XCTAssertTrue(model.beginAccountChange(platform: "slack", account: "c"))
+    model.finishAccountChange(platform: "gmail", succeeded: false)
+    XCTAssertTrue(model.failedPlatforms.contains("gmail"))
+    XCTAssertEqual(model.pendingAccounts, ["slack": "c"])
+    XCTAssertTrue(model.beginAccountChange(platform: "gmail", account: "a"))
+    model.finishAccountChange(platform: "gmail", succeeded: true)
+    XCTAssertTrue(model.failedPlatforms.isEmpty)
+  }
+
   func testAvailabilityTakesPrecedence() {
     XCTAssertEqual(state([]), .available)
     XCTAssertEqual(state([("authenticated", true)]), .connected)

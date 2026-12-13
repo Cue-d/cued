@@ -56,6 +56,7 @@ public enum Preview {
     PreviewCase(name: "use-cases-empty", page: 3),
     PreviewCase(name: "use-cases-no-agent", page: 3),
     PreviewCase(name: "application-home", page: 4),
+    PreviewCase(name: "accounts", page: 2),
   ]
 
   @MainActor
@@ -66,7 +67,7 @@ public enum Preview {
     try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
     let url = outputDirectory.appendingPathComponent(previewCase.fileName)
     let viewModel = makeViewModel(for: previewCase)
-    viewModel.isOnboarding = previewCase.name != "application-home"
+    viewModel.isOnboarding = !["application-home", "accounts"].contains(previewCase.name)
     viewModel.currentPage = previewCase.page
 
     let view = RootView(
@@ -76,7 +77,7 @@ public enum Preview {
       onDismissPermissionGuide: {},
       onRequestPermission: { _ in },
       onInstallGlobalSkill: {},
-      onEnableIntegration: { _, _ in },
+      onSetIntegrationEnabled: { _, _, _ in },
       onRemoveIntegration: { _, _ in },
       onConnectIntegration: { _, _ in },
       onLaunchAgentExample: { _, _ in },
@@ -133,7 +134,7 @@ private struct PreviewFixture {
 
   var permissions: [PermissionStatus] {
     switch name {
-    case "application-home", "permissions-granted", "platforms-mixed", "platforms-browser-download", "use-cases", "use-cases-no-agent",
+    case "accounts", "application-home", "permissions-granted", "platforms-mixed", "platforms-browser-download", "use-cases", "use-cases-no-agent",
       "platforms-browser-failed":
       return [
         permission("contacts", "granted", "Contacts access is granted", ["--contacts"]),
@@ -162,6 +163,14 @@ private struct PreviewFixture {
 
   var integrations: [IntegrationStatus] {
     switch name {
+    case "accounts":
+      return [
+        integration("contacts", "local", "Contacts", "authorized", true, contactsStats),
+        integration("imessage", "local", "Messages", "authorized", true, messagesStats),
+        integration("slack", "T123", "Cued HQ", "needs_auth", true, nil),
+        integration("gmail", "work", "Work", "authenticated", true, gmailStats),
+        integration("gmail", "personal", "Personal", "authenticated", false, nil),
+      ]
     case "platforms-mixed", "application-home", "use-cases", "use-cases-no-agent":
       return [
         integration("contacts", "local", "Contacts.app", "authorized", true, contactsStats),
