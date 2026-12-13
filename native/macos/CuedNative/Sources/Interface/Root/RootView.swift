@@ -28,7 +28,6 @@ public struct RootView: View {
   let onLaunchAgentExample: (AgentExampleID, AgentTarget) -> Void
   let onFinish: () -> Void
 
-  @State var addAccountPrompt: AddAccountPrompt?
   @State var removalPrompt: RemovalPrompt?
   @State var pendingGlobalSkillInstall = false
   @State var activePermissionGuideKey: String?
@@ -125,18 +124,6 @@ public struct RootView: View {
       }
       activePermissionGuideKey = nil
       onDismissPermissionGuide()
-    }
-    .sheet(item: $addAccountPrompt) { prompt in
-      AddAccountSheet(
-        platform: prompt.platform,
-        platformTitle: prompt.platformTitle,
-        suggestedAccountKey: prompt.suggestedAccountKey,
-        onCancel: { addAccountPrompt = nil },
-        onConnect: { accountKey in
-          addAccountPrompt = nil
-          onConnectIntegration(prompt.platform, accountKey)
-        }
-      )
     }
     .alert(item: $removalPrompt) { prompt in
       Alert(

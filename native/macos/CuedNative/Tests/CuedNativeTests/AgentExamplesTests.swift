@@ -77,7 +77,7 @@ final class AgentExamplesTests: XCTestCase {
     )
     return PlatformConfig(
       platform: platform, title: platform, capability: capability,
-      accounts: [account], placeholder: nil, supportsMultipleAccounts: false
+      accounts: [account], placeholder: nil
     )
   }
 }

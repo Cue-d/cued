@@ -325,14 +325,10 @@ func supportsAutomaticAccountDiscovery(_ platform: String) -> Bool {
 }
 
 func hidesAccountKey(platform: String, accountKey: String) -> Bool {
-  if supportsAutomaticAccountDiscovery(platform)
-    && (accountKey.hasPrefix("pending-slack-") || accountKey.hasPrefix("pending-gmail-")) {
-    return true
+  if supportsAutomaticAccountDiscovery(platform) {
+    return accountKey.hasPrefix("pending-slack-") || accountKey.hasPrefix("pending-gmail-")
   }
-  if !supportsMultipleAccounts(platform) && accountKey == "default" {
-    return true
-  }
-  return false
+  return accountKey == "default"
 }
 
 func normalizedTitle(_ value: String?) -> String {
@@ -374,22 +370,6 @@ func fallbackAccountTitle(for platform: String, authState: String) -> String {
   default:
     return "Account"
   }
-}
-
-func pendingAccountKey(
-  for platform: String,
-  existing: Set<String>
-) -> String {
-  let prefix = platform == "slack" ? "pending-slack-" : platform == "gmail" ? "pending-gmail-" : "pending-"
-  var candidate = "\(prefix)\(UUID().uuidString.prefix(8).lowercased())"
-  while existing.contains(candidate) {
-    candidate = "\(prefix)\(UUID().uuidString.prefix(8).lowercased())"
-  }
-  return candidate
-}
-
-func supportsMultipleAccounts(_ platform: String) -> Bool {
-  platform == "gmail" || platform == "slack"
 }
 
 func isRequestablePlatform(_ platform: String) -> Bool {
