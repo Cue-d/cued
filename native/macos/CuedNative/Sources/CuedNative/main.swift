@@ -8,9 +8,6 @@ import WebKit
 
 private let appleEpochOffset = 978_307_200
 nonisolated(unsafe) private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-private let defaultCallHistoryDBPath =
-  FileManager.default.homeDirectoryForCurrentUser
-  .appendingPathComponent("Library/Application Support/CallHistoryDB/CallHistory.storedata").path
 
 struct ContactRecord: Encodable {
   let sourceId: String
@@ -83,41 +80,6 @@ struct IMessageSyncBatch: Encodable {
   let chats: [IMessageChat]
   let messages: [IMessageMessage]
   let handles: [IMessageHandle]
-}
-
-struct IMessageDumpOptions {
-  var dbPath: String = appMessagesDBPath
-  var afterRowID = 0
-  var mutationsAfterRowID = 0
-  var limit = 500
-}
-
-struct IMessageWatchOptions {
-  var dbPath: String = appMessagesDBPath
-}
-
-struct CallHistoryDumpOptions {
-  var dbPath: String = defaultCallHistoryDBPath
-  var chatDBPath: String = appMessagesDBPath
-  var afterPK = 0
-  var limit = 500
-}
-
-struct CallHistoryWatchOptions {
-  var dbPath: String = defaultCallHistoryDBPath
-}
-
-struct AuthOpenOptions {
-  var platform = ""
-  var accountKey = ""
-  var sessionID = ""
-  var dbPath = ""
-}
-
-struct AuthQROptions {
-  var title = ""
-  var subtitle = ""
-  var uri = ""
 }
 
 struct WatchEvent: Encodable {
@@ -347,6 +309,7 @@ struct Command {
       throw CLIError.invalidCommand
     }
 
+    let flags = arguments.dropFirst(2)
     switch (arguments[0], arguments[1]) {
     case ("attachments", "pdf-text"):
       guard arguments.count == 4, let limit = Int(arguments[3]), limit > 0 else {
@@ -360,28 +323,32 @@ struct Command {
     case ("contacts", "watch"):
       try streamContactChanges()
     case ("imessage", "dump"):
-      let options = try parseIMessageOptions(Array(arguments.dropFirst(2)))
+      let options = try IMessageDumpOptions.parse(flags)
       try writeJSON(dumpIMessage(options: options))
     case ("imessage", "watch"):
-      let options = try parseIMessageWatchOptions(Array(arguments.dropFirst(2)))
-      try streamIMessageChanges(options: options)
+      let path = try watchDatabasePath(flags, defaultPath: appMessagesDBPath)
+      try streamIMessageChanges(dbPath: path)
     case ("callhistory", "dump"):
-      let options = try parseCallHistoryOptions(Array(arguments.dropFirst(2)))
+      let options = try CallHistoryDumpOptions.parse(flags)
       try writeJSON(dumpCallHistory(options: options))
     case ("callhistory", "watch"):
-      let options = try parseCallHistoryWatchOptions(Array(arguments.dropFirst(2)))
-      try streamCallHistoryChanges(options: options)
+      let path = try watchDatabasePath(flags, defaultPath: defaultCallHistoryDBPath)
+      try streamCallHistoryChanges(dbPath: path)
     case ("auth", "open"):
-      let options = try parseAuthOpenOptions(Array(arguments.dropFirst(2)))
+      let options = try AuthOpenOptions.parse(flags)
       try writeJSON(runManagedAuth(options: options))
     case ("auth", "qr"):
-      let options = try parseAuthQROptions(Array(arguments.dropFirst(2)))
+      let options = try AuthQROptions.parse(flags)
       try writeJSON(runAuthQRCode(options: options))
     case ("browser", "open"):
-      let url = try parseBrowserOpenURL(Array(arguments.dropFirst(2)))
+      guard flags.first == "--url", let url = flags.dropFirst().first else {
+        throw CLIError.invalidOption("usage: CuedNative browser open --url URL")
+      }
       try writeJSON(openBrowser(urlString: url))
     case ("browser", "close"):
-      let prefix = try parseBrowserClosePrefix(Array(arguments.dropFirst(2)))
+      guard flags.first == "--url-prefix", let prefix = flags.dropFirst().first else {
+        throw CLIError.invalidOption("usage: CuedNative browser close --url-prefix PREFIX")
+      }
       try writeJSON(closeBrowserTabs(urlPrefix: prefix))
     case ("login-item", "status"):
       try writeJSON(currentLoginItemStatus())
@@ -403,233 +370,6 @@ struct Command {
   private static func writeJSONLine<T: Encodable>(_ value: T) throws {
     try writeJSON(value)
     FileHandle.standardOutput.write(Data("\n".utf8))
-  }
-
-  private static func parseIMessageOptions(_ arguments: [String]) throws -> IMessageDumpOptions {
-    var options = IMessageDumpOptions()
-    var index = 0
-
-    while index < arguments.count {
-      switch arguments[index] {
-      case "--db-path":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--db-path requires a value")
-        }
-        options.dbPath = arguments[index]
-      case "--mutations-after-rowid":
-        index += 1
-        guard index < arguments.count, let value = Int(arguments[index]), value >= 0 else {
-          throw CLIError.invalidOption("--mutations-after-rowid requires a nonnegative integer")
-        }
-        options.mutationsAfterRowID = value
-      case "--after-rowid":
-        index += 1
-        guard index < arguments.count, let value = Int(arguments[index]) else {
-          throw CLIError.invalidOption("--after-rowid requires an integer")
-        }
-        options.afterRowID = value
-      case "--limit":
-        index += 1
-        guard index < arguments.count, let value = Int(arguments[index]) else {
-          throw CLIError.invalidOption("--limit requires an integer")
-        }
-        options.limit = value
-      default:
-        throw CLIError.invalidOption("unknown option: \(arguments[index])")
-      }
-      index += 1
-    }
-
-    return options
-  }
-
-  private static func parseIMessageWatchOptions(_ arguments: [String]) throws -> IMessageWatchOptions {
-    var options = IMessageWatchOptions()
-    var index = 0
-
-    while index < arguments.count {
-      switch arguments[index] {
-      case "--db-path":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--db-path requires a value")
-        }
-        options.dbPath = arguments[index]
-      default:
-        throw CLIError.invalidOption("unknown option: \(arguments[index])")
-      }
-      index += 1
-    }
-
-    return options
-  }
-
-  private static func parseCallHistoryOptions(_ arguments: [String]) throws -> CallHistoryDumpOptions {
-    var options = CallHistoryDumpOptions()
-    var index = 0
-
-    while index < arguments.count {
-      switch arguments[index] {
-      case "--db-path":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--db-path requires a value")
-        }
-        options.dbPath = arguments[index]
-      case "--chat-db-path":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--chat-db-path requires a value")
-        }
-        options.chatDBPath = arguments[index]
-      case "--after-pk":
-        index += 1
-        guard index < arguments.count, let value = Int(arguments[index]) else {
-          throw CLIError.invalidOption("--after-pk requires an integer")
-        }
-        options.afterPK = value
-      case "--limit":
-        index += 1
-        guard index < arguments.count, let value = Int(arguments[index]) else {
-          throw CLIError.invalidOption("--limit requires an integer")
-        }
-        options.limit = value
-      default:
-        throw CLIError.invalidOption("unknown option: \(arguments[index])")
-      }
-      index += 1
-    }
-
-    return options
-  }
-
-  private static func parseCallHistoryWatchOptions(_ arguments: [String]) throws -> CallHistoryWatchOptions {
-    var options = CallHistoryWatchOptions()
-    var index = 0
-
-    while index < arguments.count {
-      switch arguments[index] {
-      case "--db-path":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--db-path requires a value")
-        }
-        options.dbPath = arguments[index]
-      default:
-        throw CLIError.invalidOption("unknown option: \(arguments[index])")
-      }
-      index += 1
-    }
-
-    return options
-  }
-
-  private static func parseBrowserOpenURL(_ arguments: [String]) throws -> String {
-    guard arguments.count >= 2, arguments[0] == "--url" else {
-      throw CLIError.invalidOption("usage: CuedNative browser open --url URL")
-    }
-
-    return arguments[1]
-  }
-
-  private static func parseBrowserClosePrefix(_ arguments: [String]) throws -> String {
-    guard arguments.count >= 2, arguments[0] == "--url-prefix" else {
-      throw CLIError.invalidOption("usage: CuedNative browser close --url-prefix PREFIX")
-    }
-
-    return arguments[1]
-  }
-
-  private static func parseAuthOpenOptions(_ arguments: [String]) throws -> AuthOpenOptions {
-    var options = AuthOpenOptions()
-    var index = 0
-
-    while index < arguments.count {
-      switch arguments[index] {
-      case "--platform":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--platform requires a value")
-        }
-        options.platform = arguments[index]
-      case "--account-key":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--account-key requires a value")
-        }
-        options.accountKey = arguments[index]
-      case "--session-id":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--session-id requires a value")
-        }
-        options.sessionID = arguments[index]
-      case "--db-path":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--db-path requires a value")
-        }
-        options.dbPath = arguments[index]
-      default:
-        throw CLIError.invalidOption("unknown option: \(arguments[index])")
-      }
-      index += 1
-    }
-
-    guard !options.platform.isEmpty else {
-      throw CLIError.invalidOption("--platform is required")
-    }
-    guard !options.accountKey.isEmpty else {
-      throw CLIError.invalidOption("--account-key is required")
-    }
-    guard !options.sessionID.isEmpty else {
-      throw CLIError.invalidOption("--session-id is required")
-    }
-    guard !options.dbPath.isEmpty else {
-      throw CLIError.invalidOption("--db-path is required")
-    }
-
-    return options
-  }
-
-  private static func parseAuthQROptions(_ arguments: [String]) throws -> AuthQROptions {
-    var options = AuthQROptions()
-    var index = 0
-
-    while index < arguments.count {
-      switch arguments[index] {
-      case "--title":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--title requires a value")
-        }
-        options.title = arguments[index]
-      case "--subtitle":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--subtitle requires a value")
-        }
-        options.subtitle = arguments[index]
-      case "--uri":
-        index += 1
-        guard index < arguments.count else {
-          throw CLIError.invalidOption("--uri requires a value")
-        }
-        options.uri = arguments[index]
-      default:
-        throw CLIError.invalidOption("unknown option: \(arguments[index])")
-      }
-      index += 1
-    }
-
-    guard !options.title.isEmpty else {
-      throw CLIError.invalidOption("--title is required")
-    }
-    guard !options.uri.isEmpty else {
-      throw CLIError.invalidOption("--uri is required")
-    }
-    return options
   }
 
   private static func openBrowser(urlString: String) throws -> BrowserCommandResult {
@@ -915,9 +655,9 @@ struct Command {
   }
 
   @MainActor
-  private static func streamIMessageChanges(options: IMessageWatchOptions) throws {
+  private static func streamIMessageChanges(dbPath: String) throws {
     try streamDatabaseChanges(
-      dbPath: options.dbPath,
+      dbPath: dbPath,
       event: "messages_changed",
       directoryName: "messages directory",
       error: CLIError.imessageWatch
@@ -1050,9 +790,9 @@ struct Command {
   }
 
   @MainActor
-  private static func streamCallHistoryChanges(options: CallHistoryWatchOptions) throws {
+  private static func streamCallHistoryChanges(dbPath: String) throws {
     try streamDatabaseChanges(
-      dbPath: options.dbPath,
+      dbPath: dbPath,
       event: "callhistory_changed",
       directoryName: "call history directory",
       error: CLIError.callHistory
