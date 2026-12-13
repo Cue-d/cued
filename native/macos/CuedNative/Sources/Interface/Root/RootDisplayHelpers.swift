@@ -203,26 +203,16 @@ func permissionKey(for platform: String) -> String? {
   }
 }
 
-func showsCompletionCheckmark(
-  for configuration: PlatformConfig,
-  integration: IntegrationStatus
-) -> Bool {
-  if !configuration.isRequestable {
-    return configuration.capability.availability == "available"
-  }
-  return integration.enabled && isConnectedAuthState(integration.authState)
-}
-
 func platformDescription(for configuration: PlatformConfig) -> String {
   switch configuration.platform {
   case "contacts":
     return "Adds your local contacts so Cued can recognize people across conversations."
   case "phone_calls":
-    return "Adds your recent phone calls from this Mac."
+    return "Includes recent calls from this Mac."
   case "imessage":
-    return "Syncs your Messages conversations from this Mac."
+    return "Includes conversations and recent calls from this Mac."
   case "gmail":
-    return "Syncs Gmail messages after you grant readonly access with Google OAuth."
+    return "Connect a mailbox with read-only access."
   case "slack":
     return "Syncs messages from each Slack workspace you connect."
   case "discord":
@@ -290,13 +280,6 @@ func readableAuthState(_ platform: String, _ value: String) -> String {
 
 func usesQRLink(_ platform: String) -> Bool {
   platform == "signal" || platform == "whatsapp"
-}
-
-func needsAuthAttention(_ platform: String, authState: String) -> Bool {
-  if usesQRLink(platform) {
-    return false
-  }
-  return authState == "blocked" || authState == "check_failed"
 }
 
 func formatCount(_ value: Int) -> String {

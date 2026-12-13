@@ -107,7 +107,7 @@ extension RootView {
           .textSelection(.enabled)
       }
       Spacer(minLength: 12)
-      actionButton(title: "Try again", action: retry)
+      Button("Try again", action: retry)
     }
     .padding(12)
     .background(

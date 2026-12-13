@@ -76,7 +76,7 @@ struct RootPreview: View {
       onDismissPermissionGuide: {},
       onRequestPermission: { _ in },
       onInstallGlobalSkill: {},
-      onEnableIntegration: { _, _ in },
+      onSetIntegrationEnabled: { _, _, _ in },
       onRemoveIntegration: { _, _ in },
       onConnectIntegration: { _, _ in },
       onLaunchAgentExample: { _, _ in },

@@ -45,7 +45,6 @@ final class RootWindowController: NSWindowController {
   // Bumped whenever an integration command is issued, so a snapshot that was read before the
   // command cannot overwrite what the user just did.
   private var integrationCommandGeneration = 0
-  private var integrationCommandsInFlight = 0
   private var lastAgentTargetRefreshAt = Date.distantPast
   private var pendingStatusRefreshTask: Task<Void, Never>?
   private var pendingPermissionRefreshTask: Task<Void, Never>?
@@ -102,8 +101,8 @@ final class RootWindowController: NSWindowController {
         onDismissPermissionGuide: { PermissionGuideAssistant.shared.dismiss() },
         onRequestPermission: { [weak self] flags in self?.requestPermission(flags: flags) },
         onInstallGlobalSkill: { [weak self] in self?.installSkill() },
-        onEnableIntegration: { [weak self] platform, accountKey in
-          self?.enableIntegration(platform: platform, accountKey: accountKey)
+        onSetIntegrationEnabled: { [weak self] platform, accountKey, enabled in
+          self?.runIntegrationCommands([enabled ? "enable" : "disable"], platform: platform, accountKey: accountKey)
         },
         onRemoveIntegration: { [weak self] platform, accountKey in
           self?.removeIntegration(platform: platform, accountKey: accountKey)
@@ -154,7 +153,7 @@ final class RootWindowController: NSWindowController {
 
   private func refreshForDaemonChange() {
     // While a command is in flight its completion refreshes anyway, with the result.
-    guard window?.isVisible == true, integrationCommandsInFlight == 0 else {
+    guard window?.isVisible == true, viewModel.pendingAccounts.isEmpty else {
       return
     }
     refresh()
@@ -532,37 +531,28 @@ final class RootWindowController: NSWindowController {
     schedulePermissionRefresh()
   }
 
-  private func enableIntegration(platform: String, accountKey: String) {
-    runIntegrationCommands([(action: "enable", platform: platform, accountKey: accountKey)])
-  }
-
   private func removeIntegration(platform: String, accountKey: String) {
-    runIntegrationCommands([(action: "remove", platform: platform, accountKey: accountKey)])
+    runIntegrationCommands(["remove"], platform: platform, accountKey: accountKey)
   }
 
-  private func runIntegrationCommands(
-    _ commands: [(action: String, platform: String, accountKey: String)]
-  ) {
-    viewModel.beginRefresh()
+  private func runIntegrationCommands(_ actions: [String], platform: String, accountKey: String) {
+    guard viewModel.beginAccountChange(platform: platform, account: accountKey) else { return }
     integrationCommandGeneration += 1
-    integrationCommandsInFlight += 1
     let daemonSupervisor = self.daemonSupervisor
     let daemonClient: DaemonClient = self.daemonClient
-    Task.detached(priority: .userInitiated) { [daemonSupervisor, daemonClient] in
-      for command in commands {
-        _ = await Self.sendIntegrationCommand(
-          command.action,
-          platform: command.platform,
-          accountKey: command.accountKey,
-          daemonClient: daemonClient,
-          daemonSupervisor: daemonSupervisor
-        )
-      }
-      await MainActor.run {
-        self.integrationCommandsInFlight -= 1
-        self.onRefresh()
-        self.refresh()
-      }
+    Task {
+      let succeeded = await Task.detached(priority: .userInitiated) {
+        for action in actions {
+          guard await Self.sendIntegrationCommand(
+            action, platform: platform, accountKey: accountKey,
+            daemonClient: daemonClient, daemonSupervisor: daemonSupervisor
+          ) else { return false }
+        }
+        return true
+      }.value
+      viewModel.finishAccountChange(platform: platform, succeeded: succeeded)
+      onRefresh()
+      refresh()
     }
   }
 
@@ -575,19 +565,19 @@ final class RootWindowController: NSWindowController {
     }
 
     if configuration.knownAccounts.contains(where: {
-      $0.accountKey == accountKey && ($0.authState == "requested" || $0.authState == "in_progress")
+      $0.isSigningIn && ($0.accountKey == accountKey || configuration.supportsMultipleAccounts)
     }) {
       return
     }
 
-    var commands = [(action: String, platform: String, accountKey: String)]()
+    var commands = [String]()
     if configuration.accounts.contains(where: { $0.accountKey == accountKey && !$0.enabled }) {
-      commands.append((action: "enable", platform: platform, accountKey: accountKey))
+      commands.append("enable")
     }
     // The daemon answers `connect` as soon as the sign-in process is launched, and announces
     // each later step (signed in, failed, cancelled) itself.
-    commands.append((action: "connect", platform: platform, accountKey: accountKey))
-    runIntegrationCommands(commands)
+    commands.append("connect")
+    runIntegrationCommands(commands, platform: platform, accountKey: accountKey)
   }
 
   private func installSkill() {

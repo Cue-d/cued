@@ -22,7 +22,7 @@ public struct RootView: View {
   let onDismissPermissionGuide: () -> Void
   let onRequestPermission: ([String]) -> Void
   let onInstallGlobalSkill: () -> Void
-  let onEnableIntegration: (String, String) -> Void
+  let onSetIntegrationEnabled: (String, String, Bool) -> Void
   let onRemoveIntegration: (String, String) -> Void
   let onConnectIntegration: (String, String) -> Void
   let onLaunchAgentExample: (AgentExampleID, AgentTarget) -> Void
@@ -31,8 +31,6 @@ public struct RootView: View {
   @State var addAccountPrompt: AddAccountPrompt?
   @State var removalPrompt: RemovalPrompt?
   @State var pendingGlobalSkillInstall = false
-  @State var pendingIntegrationActionIDs = Set<String>()
-  @State var pendingRemovedIntegrationIDs = Set<String>()
   @State var activePermissionGuideKey: String?
   @State var selectedExample: AgentExampleID = .catchUp
 
@@ -43,7 +41,7 @@ public struct RootView: View {
     onDismissPermissionGuide: @escaping () -> Void,
     onRequestPermission: @escaping ([String]) -> Void,
     onInstallGlobalSkill: @escaping () -> Void,
-    onEnableIntegration: @escaping (String, String) -> Void,
+    onSetIntegrationEnabled: @escaping (String, String, Bool) -> Void,
     onRemoveIntegration: @escaping (String, String) -> Void,
     onConnectIntegration: @escaping (String, String) -> Void,
     onLaunchAgentExample: @escaping (AgentExampleID, AgentTarget) -> Void,
@@ -55,7 +53,7 @@ public struct RootView: View {
     self.onDismissPermissionGuide = onDismissPermissionGuide
     self.onRequestPermission = onRequestPermission
     self.onInstallGlobalSkill = onInstallGlobalSkill
-    self.onEnableIntegration = onEnableIntegration
+    self.onSetIntegrationEnabled = onSetIntegrationEnabled
     self.onRemoveIntegration = onRemoveIntegration
     self.onConnectIntegration = onConnectIntegration
     self.onLaunchAgentExample = onLaunchAgentExample
@@ -112,7 +110,6 @@ public struct RootView: View {
     }
     .onChange(of: viewModel.refreshSequence) { _ in
       pendingGlobalSkillInstall = false
-      prunePendingIntegrationActions()
       if shouldDismissPermissionGuide(
         activePermissionKey: activePermissionGuideKey,
         permissions: viewModel.permissionStatuses
@@ -129,10 +126,6 @@ public struct RootView: View {
       activePermissionGuideKey = nil
       onDismissPermissionGuide()
     }
-    .onChange(of: platformRefreshSignature) { _ in
-      pendingIntegrationActionIDs.removeAll()
-      pendingRemovedIntegrationIDs.removeAll()
-    }
     .sheet(item: $addAccountPrompt) { prompt in
       AddAccountSheet(
         platform: prompt.platform,
@@ -148,35 +141,12 @@ public struct RootView: View {
     .alert(item: $removalPrompt) { prompt in
       Alert(
         title: SwiftUI.Text("Remove \(prompt.accountTitle)?"),
-        message: SwiftUI.Text("This deletes the saved \(prompt.platformTitle) connection from this Mac."),
+        message: SwiftUI.Text("This stops sign-in and deletes the saved \(prompt.platformTitle) connection and its local sign-in data from this Mac."),
         primaryButton: .destructive(SwiftUI.Text("Remove")) {
-          pendingIntegrationActionIDs.insert(prompt.id)
-          pendingRemovedIntegrationIDs.insert(prompt.id)
           onRemoveIntegration(prompt.platform, prompt.accountKey)
         },
         secondaryButton: .cancel()
       )
-    }
-  }
-
-  func prunePendingIntegrationActions() {
-    let activePendingIDs = Set(
-      viewModel.platformConfigurations.flatMap { configuration in
-        visibleKnownAccounts(for: configuration).compactMap { integration in
-          integration.authState == "requested" || integration.authState == "in_progress"
-            ? integration.id
-            : nil
-        }
-      }
-    )
-    pendingIntegrationActionIDs.formIntersection(activePendingIDs)
-  }
-
-  var platformRefreshSignature: [String] {
-    viewModel.platformConfigurations.flatMap { configuration in
-      configuration.knownAccounts.map { integration in
-        "\(integration.id):\(integration.authState):\(integration.enabled)"
-      }
     }
   }
 

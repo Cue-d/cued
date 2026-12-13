@@ -19,6 +19,7 @@ final class PreviewTests: XCTestCase {
         "use-cases-empty",
         "use-cases-no-agent",
         "application-home",
+        "accounts",
       ]
     )
     XCTAssertEqual(Set(Preview.cases.map(\.name)).count, Preview.cases.count)

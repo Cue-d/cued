@@ -1,372 +1,143 @@
-import AppKit
-import Combine
 import SwiftUI
 
 extension RootView {
-  func platformCard(_ configuration: PlatformConfig) -> some View {
-    let isFullyConnected = isPlatformComplete(configuration)
-    let shouldShowAccountControls = showsAccountRows(for: configuration)
-    let shouldDimCard = isFullyConnected && !shouldShowAccountControls
-
-    return VStack(alignment: .leading, spacing: 14) {
-      HStack(alignment: .top, spacing: 12) {
-        PlatformIcon(platform: configuration.platform)
-
-        VStack(alignment: .leading, spacing: 5) {
-          Text(configuration.title)
-            .font(.headline)
-            .foregroundStyle(isFullyConnected ? .secondary : .primary)
-          Text(platformDescription(for: configuration))
-            .font(.subheadline)
-            .foregroundStyle(isFullyConnected ? .tertiary : .secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
+  func platformCard(_ config: PlatformConfig) -> some View {
+    let accounts = config.accounts
+    let state = SourceState(config)
+    let busy = viewModel.pendingAccounts[config.platform] != nil
+    let signInPending = busy || accounts.contains { $0.isSigningIn }
+    let showsAccounts = config.isRequestable && !accounts.isEmpty
+    return VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 12) {
+        PlatformIcon(platform: config.platform)
+          .scaleEffect(0.85)
+          .frame(width: 34, height: 34)
+        VStack(alignment: .leading, spacing: 4) {
+          Text(config.title).font(.headline)
+          if !showsAccounts {
+            Text(platformDescription(for: config))
+              .font(.callout)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
         }
-
-        Spacer(minLength: 12)
-
-        if configuration.needsPermission {
-          attentionBadge(title: "Needs access")
-        } else if isFullyConnected {
-          Image(systemName: "checkmark.circle.fill")
-            .font(.title3.weight(.semibold))
-            .foregroundStyle(.green)
-            .accessibilityLabel("\(configuration.title) connected")
-        } else if !shouldShowAccountControls && visibleKnownAccounts(for: configuration).contains(where: {
-          pendingIntegrationActionIDs.contains($0.id)
-        }) {
-          ProgressView()
-            .controlSize(.small)
-            .padding(.top, 10)
-        } else if !shouldShowAccountControls, let action = platformLevelAction(for: configuration) {
-          actionButton(title: action.title, action: action.handler)
+        Spacer()
+        if config.needsPermission {
+          Button("Review access") { viewModel.currentPage = RootPage.permissions.rawValue }
+        } else if !config.isConnectable {
+          Label(state.rawValue, systemImage: state.symbol)
+            .foregroundStyle(state.tint)
+            .font(.callout)
+        } else if config.supportsMultipleAccounts || accounts.isEmpty {
+          let noun = accountNoun(for: config.platform)
+          Button(accounts.isEmpty ? "Connect" : "Add \(noun)") { addAccount(config) }
+            .disabled(signInPending)
         }
       }
 
-      if shouldShowAccountControls {
-        if configuration.supportsMultipleAccounts {
-          multiAccountRows(configuration)
-        } else if let integration = configuration.accounts.first ?? configuration.placeholder {
-          accountRow(configuration, integration: integration)
-        }
+      if viewModel.failedPlatforms.contains(config.platform) {
+        Label("Couldn’t confirm the change. Check the account before trying again.", systemImage: "exclamationmark.triangle")
+          .font(.callout)
+          .foregroundStyle(.orange)
       }
 
-      if let status = platformSignInBrowserStatus(for: configuration, showsAccountRows: shouldShowAccountControls) {
+      if showsAccounts {
+        ForEach(accounts) { account in
+          accountRow(config, account: account)
+        }
+        .padding(.leading, 46)
+        .disabled(busy)
+      }
+
+      if let status = viewModel.signInBrowser, status.platform == config.platform {
         if status.isFailed {
           signInBrowserFailure(status) {
             onConnectIntegration(status.platform, status.accountKey)
           }
+          .disabled(signInPending)
         } else {
-          signInBrowserProgress(status)
-            .padding(.leading, 40)
-        }
-      }
-    }
-    .padding(.vertical, 2)
-    .opacity(shouldDimCard ? 0.7 : 1.0)
-  }
-
-  /// Sign-in browser state that belongs on the card itself rather than under an account: a
-  /// failure (the account may be gone from the list by then), or progress for an account the
-  /// card does not list.
-  func platformSignInBrowserStatus(
-    for configuration: PlatformConfig,
-    showsAccountRows: Bool
-  ) -> SignInBrowserStatus? {
-    guard let status = viewModel.signInBrowser, status.platform == configuration.platform else {
-      return nil
-    }
-    if status.isFailed {
-      return status
-    }
-    let listed = showsAccountRows && visibleAccounts(for: configuration).contains {
-      status.matches(platform: $0.platform, accountKey: $0.accountKey)
-        && ($0.authState == "requested" || $0.authState == "in_progress")
-    }
-    return listed ? nil : status
-  }
-
-  func showsAccountRows(for configuration: PlatformConfig) -> Bool {
-    if configuration.supportsMultipleAccounts {
-      return !visibleAccounts(for: configuration).isEmpty
-    }
-
-    guard let integration = visibleAccounts(for: configuration).first else {
-      return false
-    }
-
-    if isConnectedAuthState(integration.authState) {
-      return true
-    }
-
-    return integration.authState == "requested"
-      || integration.authState == "in_progress"
-      || integration.authState == "blocked"
-      || integration.authState == "check_failed"
-  }
-
-  func visibleAccounts(for configuration: PlatformConfig) -> [IntegrationStatus] {
-    configuration.accounts.filter { !pendingRemovedIntegrationIDs.contains($0.id) }
-  }
-
-  func visibleKnownAccounts(for configuration: PlatformConfig) -> [IntegrationStatus] {
-    let accounts = visibleAccounts(for: configuration)
-    if accounts.isEmpty, let placeholder = configuration.placeholder,
-       !pendingRemovedIntegrationIDs.contains(placeholder.id) {
-      return [placeholder]
-    }
-    return accounts
-  }
-
-  func multiAccountRows(_ configuration: PlatformConfig) -> some View {
-    let accounts = visibleAccounts(for: configuration)
-    return VStack(alignment: .leading, spacing: 10) {
-      if !accounts.isEmpty {
-        ForEach(Array(accounts.enumerated()), id: \.element.id) { index, integration in
-          accountRow(configuration, integration: integration)
-          if index < accounts.count - 1 {
-            Divider()
-          }
-        }
-      }
-
-      if let action = platformLevelAction(for: configuration) {
-        HStack {
-          Spacer(minLength: 0)
-          actionButton(title: action.title, prominent: false, action: action.handler)
+          signInBrowserProgress(status).padding(.leading, 46)
         }
       }
     }
   }
 
-  func accountRow(
-    _ configuration: PlatformConfig,
-    integration: IntegrationStatus
-  ) -> some View {
-    let action = primaryAccountAction(for: configuration, integration: integration)
-    let removeAccountAction = removeAccountAction(for: configuration, integration: integration)
-    let isPending = pendingIntegrationActionIDs.contains(integration.id)
+  private func addAccount(_ config: PlatformConfig) {
+    if !config.supportsMultipleAccounts {
+      guard let account = config.placeholder ?? config.accounts.first else { return }
+      onConnectIntegration(account.platform, account.accountKey)
+    } else if supportsAutomaticAccountDiscovery(config.platform) {
+      onConnectIntegration(config.platform, viewModel.suggestedAccountKey(for: config.platform))
+    } else {
+      addAccountPrompt = AddAccountPrompt(
+        platform: config.platform,
+        platformTitle: config.title,
+        suggestedAccountKey: viewModel.suggestedAccountKey(for: config.platform)
+      )
+    }
+  }
 
-    return HStack(alignment: .top, spacing: 12) {
-      VStack(alignment: .leading, spacing: 4) {
-        Text(accountTitle(for: configuration, integration: integration))
-          .font(.subheadline.weight(.semibold))
-        Text(accountDetail(for: configuration, integration: integration))
-          .font(.subheadline)
+  private func accountRow(_ config: PlatformConfig, account: IntegrationStatus) -> some View {
+    let title = accountTitle(for: config, integration: account)
+    let signingIn = account.isSigningIn
+    let connected = isConnectedAuthState(account.authState)
+    let pending = viewModel.pendingAccounts[config.platform] == account.accountKey
+    return HStack(spacing: 10) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title).fontWeight(.medium).textSelection(.enabled)
+        Text(accountDetail(account, title: title))
+          .font(.callout)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
           .textSelection(.enabled)
-        if let status = viewModel.signInBrowser,
-           !status.isFailed,
-           status.matches(platform: integration.platform, accountKey: integration.accountKey),
-           integration.authState == "requested" || integration.authState == "in_progress" {
-          signInBrowserProgress(status)
+      }
+      Spacer(minLength: 8)
+      if pending || signingIn {
+        ProgressView().controlSize(.small)
+      }
+      if config.isConnectable && !signingIn {
+        if !connected {
+          Button("Reconnect") { onConnectIntegration(account.platform, account.accountKey) }
+            .disabled(config.accounts.contains { $0.isSigningIn })
+        } else if !account.enabled {
+          Button("Resume") { onSetIntegrationEnabled(account.platform, account.accountKey, true) }
         }
       }
-
-      Spacer(minLength: 12)
-
-      if isPending {
-        pendingIndicator()
-          .padding(.top, 3)
-      }
-      if let removeAccountAction {
-        actionButton(title: removeAccountAction.title, action: removeAccountAction.handler)
-      }
-      if let action {
-        actionButton(title: action.title, action: action.handler)
-      }
-    }
-    .padding(.leading, 40)
-  }
-
-  func actionButton(
-    title: String,
-    prominent: Bool = false,
-    action: @escaping () -> Void
-  ) -> some View {
-    Group {
-      if prominent {
-        Button(title, action: action)
-          .buttonStyle(
-            PermissionActionButtonStyle(
-              variant: .prominent,
-              size: .regular
-            )
+      Menu {
+        if connected && account.enabled {
+          Button("Pause sync") { onSetIntegrationEnabled(account.platform, account.accountKey, false) }
+          Divider()
+        }
+        Button("Remove account…", role: .destructive) {
+          removalPrompt = RemovalPrompt(
+            platform: config.platform, platformTitle: config.title,
+            accountKey: account.accountKey, accountTitle: title
           )
-      } else {
-        Button(title, action: action)
-          .buttonStyle(
-            PermissionActionButtonStyle(
-              variant: .secondary,
-              size: .regular
-            )
-          )
+        }
+      } label: {
+        Image(systemName: "ellipsis.circle")
       }
+      .menuStyle(.borderlessButton)
+      .menuIndicator(.hidden)
+      .fixedSize()
+      .accessibilityLabel("Actions for \(title)")
+      .help("Manage \(title)")
     }
   }
 
-  func pendingIndicator() -> some View {
-    ProgressView()
-      .controlSize(.small)
-      .frame(width: 24, height: 24, alignment: .center)
-  }
-
-  func primaryAccountAction(
-    for configuration: PlatformConfig,
-    integration: IntegrationStatus
-  ) -> (title: String, handler: () -> Void)? {
-    if configuration.capability.availability == "unsupported" || configuration.capability.availability == "requires_helper" {
-      return nil
+  private func accountDetail(_ account: IntegrationStatus, title: String) -> String {
+    var parts = [String]()
+    if !hidesAccountKey(platform: account.platform, accountKey: account.accountKey),
+       normalizedTitle(title) != normalizedTitle(account.accountKey) {
+      parts.append(account.accountKey)
     }
-    if configuration.needsPermission {
-      return (
-        "Open permissions",
-        {
-          withAnimation {
-            viewModel.currentPage = RootPage.permissions.rawValue
-          }
-        }
-      )
+    if isConnectedAuthState(account.authState) {
+      parts.append(account.enabled ? "Connected" : "Sync paused")
+    } else {
+      parts.append(readableAuthState(account.platform, account.authState))
     }
-    guard configuration.isRequestable else {
-      return nil
-    }
-
-    let isConnected = isConnectedAuthState(integration.authState)
-    if !integration.enabled && isConnected {
-      return (
-        "Turn on",
-        {
-          pendingIntegrationActionIDs.insert(integration.id)
-          onEnableIntegration(configuration.platform, integration.accountKey)
-        }
-      )
-    }
-    if isConnected {
-      return nil
-    }
-    if integration.authState == "requested" || integration.authState == "in_progress" {
-      return nil
-    }
-
-    let title =
-      integration.authState == "failed"
-        || needsAuthAttention(configuration.platform, authState: integration.authState)
-        ? "Connect again"
-        : "Connect"
-    return (
-      title,
-      {
-        pendingIntegrationActionIDs.insert(integration.id)
-        onConnectIntegration(configuration.platform, integration.accountKey)
-      }
-    )
-  }
-
-  func removeAccountAction(
-    for configuration: PlatformConfig,
-    integration: IntegrationStatus
-  ) -> (title: String, handler: () -> Void)? {
-    guard configuration.accounts.contains(where: {
-      $0.platform == integration.platform && $0.accountKey == integration.accountKey
-    }) else {
-      return nil
-    }
-
-    guard configuration.isRequestable else {
-      return nil
-    }
-
-    if integration.authState == "requested" || integration.authState == "in_progress" {
-      return (
-        "Cancel",
-        {
-          pendingIntegrationActionIDs.insert(integration.id)
-          pendingRemovedIntegrationIDs.insert(integration.id)
-          onRemoveIntegration(configuration.platform, integration.accountKey)
-        }
-      )
-    }
-
-    return (
-      "Remove",
-      {
-        removalPrompt = RemovalPrompt(
-          platform: configuration.platform,
-          platformTitle: configuration.title,
-          accountKey: integration.accountKey,
-          accountTitle: accountTitle(for: configuration, integration: integration)
-        )
-      }
-    )
-  }
-
-  func platformLevelAction(
-    for configuration: PlatformConfig
-  ) -> (title: String, handler: () -> Void)? {
-    if configuration.capability.availability == "unsupported" || configuration.capability.availability == "requires_helper" {
-      return nil
-    }
-    if configuration.needsPermission {
-      return (
-        "Open permissions",
-        {
-          withAnimation {
-            viewModel.currentPage = RootPage.permissions.rawValue
-          }
-        }
-      )
-    }
-    guard configuration.isConnectable else {
-      return nil
-    }
-
-    if configuration.supportsMultipleAccounts {
-      let noun = accountNoun(for: configuration.platform)
-      let title = visibleAccounts(for: configuration).isEmpty && supportsAutomaticAccountDiscovery(configuration.platform)
-        ? "Connect"
-        : "Add \(noun)"
-      return (
-        title,
-        {
-          if supportsAutomaticAccountDiscovery(configuration.platform) {
-            onConnectIntegration(
-              configuration.platform,
-              viewModel.suggestedAccountKey(for: configuration.platform)
-            )
-          } else {
-            addAccountPrompt = AddAccountPrompt(
-              platform: configuration.platform,
-              platformTitle: configuration.title,
-              suggestedAccountKey: viewModel.suggestedAccountKey(for: configuration.platform)
-            )
-          }
-        }
-      )
-    }
-
-    if let integration = configuration.placeholder ?? configuration.accounts.first {
-      let isConnected = isConnectedAuthState(integration.authState)
-      if !integration.enabled && isConnected {
-        return (
-          "Turn on",
-          {
-            pendingIntegrationActionIDs.insert(integration.id)
-            onEnableIntegration(configuration.platform, integration.accountKey)
-          }
-        )
-      }
-      return (
-        isConnected ? "Connect again" : "Connect",
-        {
-          pendingIntegrationActionIDs.insert(integration.id)
-          onConnectIntegration(configuration.platform, integration.accountKey)
-        }
-      )
-    }
-
-    return nil
+    if let summary = dataSummary(account) { parts.append(summary) }
+    return parts.joined(separator: " · ")
   }
 
   func accountTitle(
@@ -385,28 +156,6 @@ extension RootView {
       return integration.accountKey
     }
     return fallbackAccountTitle(for: configuration.platform, authState: integration.authState)
-  }
-
-  func accountDetail(
-    for configuration: PlatformConfig,
-    integration: IntegrationStatus
-  ) -> String {
-    var parts = [readableAuthState(configuration.platform, integration.authState)]
-    if let dataSummary = dataSummary(integration) {
-      parts.append(dataSummary)
-    }
-    if !integration.enabled && isConnectedAuthState(integration.authState) {
-      parts.append("turned off")
-    }
-    if configuration.needsPermission {
-      parts[0] = "Needs Full Disk Access"
-    }
-    if normalizedTitle(accountTitle(for: configuration, integration: integration))
-      != normalizedTitle(integration.accountKey),
-       !hidesAccountKey(platform: integration.platform, accountKey: integration.accountKey) {
-      parts.append(integration.accountKey)
-    }
-    return parts.joined(separator: " • ")
   }
 
   func dataSummary(_ integration: IntegrationStatus) -> String? {
@@ -430,31 +179,5 @@ extension RootView {
       return "\(formatCount(stats.rawEvents)) items captured, indexing"
     }
     return nil
-  }
-
-  func isPlatformComplete(_ configuration: PlatformConfig) -> Bool {
-    if configuration.needsPermission {
-      return false
-    }
-    if configuration.platform == "phone_calls" {
-      return true
-    }
-    let accounts = visibleAccounts(for: configuration)
-    if accounts.isEmpty {
-      return false
-    }
-    return accounts.allSatisfy { showsCompletionCheckmark(for: configuration, integration: $0) }
-  }
-
-  func attentionBadge(title: String) -> some View {
-    Text(title)
-      .font(.caption.weight(.semibold))
-      .foregroundStyle(.orange)
-      .padding(.horizontal, 8)
-      .padding(.vertical, 5)
-      .background(
-        Capsule(style: .continuous)
-          .fill(Color.orange.opacity(0.13))
-      )
   }
 }

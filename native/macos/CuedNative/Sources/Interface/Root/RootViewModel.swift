@@ -243,6 +243,21 @@ public final class RootViewModel: ObservableObject {
   @Published public var currentPage = 0
   @Published public private(set) var refreshFailed = false
   @Published public var isRefreshing = false
+  @Published public private(set) var pendingAccounts: [String: String] = [:]
+  @Published public private(set) var failedPlatforms = Set<String>()
+
+  public func beginAccountChange(platform: String, account: String) -> Bool {
+    guard pendingAccounts[platform] == nil else { return false }
+    pendingAccounts[platform] = account
+    failedPlatforms.remove(platform)
+    return true
+  }
+
+  public func finishAccountChange(platform: String, succeeded: Bool) {
+    pendingAccounts.removeValue(forKey: platform)
+    if !succeeded { failedPlatforms.insert(platform) }
+  }
+
   @Published public var platformConfigurations: [PlatformConfig] = []
   @Published public var permissionStatuses: [PermissionStatus] = defaultPermissionStatuses()
   @Published public var globalSkillStatus = defaultSkillStatus()
