@@ -19,19 +19,19 @@ extension RootView {
       .padding(.top, 62)
 
       VStack(spacing: 10) {
-        workflowRow(
+        WorkflowRow(
           icon: "lock.laptopcomputer",
           title: "Grant local access",
           detail: "Contacts and messages stay on this Mac.",
           tint: Color(red: 0.12, green: 0.68, blue: 0.78)
         )
-        workflowRow(
+        WorkflowRow(
           icon: "arrow.triangle.2.circlepath",
           title: "Connect sources",
           detail: "Cued indexes into a local database.",
           tint: Color(red: 0.28, green: 0.52, blue: 0.96)
         )
-        workflowRow(
+        WorkflowRow(
           icon: "terminal",
           title: "Use with agents",
           detail: "Codex and Claude Code can read the context you choose.",

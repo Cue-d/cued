@@ -127,17 +127,11 @@ final class RootWindowController: NSWindowController {
 
   func showAndRefresh(
     forceActivePermissionRefresh: Bool = false,
-    resetToFirstPage: Bool = false,
-    defaultToLastPage: Bool = false,
-    initialPage: Int? = nil
+    initialPage: Int = RootPage.application.rawValue,
+    isOnboarding: Bool = false
   ) {
-    if let initialPage {
-      viewModel.currentPage = min(max(initialPage, 0), max(0, viewModel.pageCount - 1))
-    } else if resetToFirstPage {
-      viewModel.currentPage = 0
-    } else if defaultToLastPage {
-      viewModel.currentPage = max(0, viewModel.pageCount - 1)
-    }
+    viewModel.isOnboarding = isOnboarding
+    viewModel.currentPage = min(max(initialPage, 0), viewModel.pageCount - 1)
     NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
     showWindow(nil)
     window?.makeMain()
@@ -192,7 +186,8 @@ final class RootWindowController: NSWindowController {
     }
     showAndRefresh(
       forceActivePermissionRefresh: forceActivePermissionRefresh,
-      initialPage: initialPage
+      initialPage: initialPage,
+      isOnboarding: true
     )
   }
 
@@ -289,7 +284,7 @@ final class RootWindowController: NSWindowController {
         self.viewModel.apply(
           permissions: permissions,
           globalSkill: snapshot.globalSkill,
-          relationshipSummary: snapshot.relationshipSummary ?? RelationshipSummary(),
+          relationshipSummary: snapshot.relationshipSummary ?? RelationshipSummary(source: "unavailable"),
           allIntegrations: self.cachedAllIntegrations,
           integrations: setupIntegrations,
           signInBrowser: snapshot.signInBrowser

@@ -239,7 +239,9 @@ public final class RootViewModel: ObservableObject {
   nonisolated public static let windowWidth: CGFloat = 630
   nonisolated public static let windowHeight: CGFloat = 752
 
+  @Published public var isOnboarding = true
   @Published public var currentPage = 0
+  @Published public private(set) var refreshFailed = false
   @Published public var isRefreshing = false
   @Published public var platformConfigurations: [PlatformConfig] = []
   @Published public var permissionStatuses: [PermissionStatus] = defaultPermissionStatuses()
@@ -314,12 +316,14 @@ public final class RootViewModel: ObservableObject {
       allIntegrations: allIntegrations,
       setupIntegrations: integrations
     )
+    refreshFailed = false
     hasLoadedSnapshot = true
     isRefreshing = false
     refreshSequence += 1
   }
 
   public func finishRefreshWithoutSnapshot() {
+    refreshFailed = true
     isRefreshing = false
     refreshSequence += 1
   }
