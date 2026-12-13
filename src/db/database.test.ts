@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CuedDatabase, openExistingCuedDatabase } from "./database.js";
+import { CuedDatabase, openExistingCuedDatabase, type RawEventInput } from "./database.js";
 import { drainSearchIndex } from "./search-index-drain.js";
 
 describe("CuedDatabase", () => {
@@ -2113,6 +2113,19 @@ describe("CuedDatabase", () => {
     db.close();
   });
 
+  function messageEvent(id: string, content = ""): RawEventInput {
+    return {
+      id,
+      platform: "slack",
+      accountKey: "default",
+      entityKind: "message",
+      eventKind: "created",
+      observedAt: 1,
+      dedupeKey: id,
+      payload: { sourceMessageKey: id, sourceConversationKey: "c1", content },
+    };
+  }
+
   it("batches source account and raw event writes without duplicating rows", () => {
     const db = createDb();
 
@@ -2130,36 +2143,9 @@ describe("CuedDatabase", () => {
     ]);
 
     const insertResult = db.insertRawEvents([
-      {
-        id: "event-1",
-        platform: "slack",
-        accountKey: "default",
-        entityKind: "message",
-        eventKind: "created",
-        observedAt: 100,
-        dedupeKey: "event-1",
-        payload: { sourceMessageKey: "m1", sourceConversationKey: "c1" },
-      },
-      {
-        id: "event-1",
-        platform: "slack",
-        accountKey: "default",
-        entityKind: "message",
-        eventKind: "created",
-        observedAt: 100,
-        dedupeKey: "event-1",
-        payload: { sourceMessageKey: "m1", sourceConversationKey: "c1" },
-      },
-      {
-        id: "event-2",
-        platform: "slack",
-        accountKey: "default",
-        entityKind: "message",
-        eventKind: "created",
-        observedAt: 101,
-        dedupeKey: "event-2",
-        payload: { sourceMessageKey: "m2", sourceConversationKey: "c1" },
-      },
+      messageEvent("event-1"),
+      messageEvent("event-1"),
+      messageEvent("event-2"),
     ]);
 
     expect(db.getOverview().sourceAccounts).toBe(1);
@@ -2174,6 +2160,43 @@ describe("CuedDatabase", () => {
       "message.created@1",
     ]);
 
+    db.close();
+  });
+
+  it("reports only new raw rows in input order across chunks and conflicts", () => {
+    const db = createDb();
+    const saved = messageEvent("saved");
+    db.insertRawEvent(saved);
+    const fresh = Array.from({ length: 300 }, (_, i) => messageEvent(`m-${i}`));
+    const replacement = messageEvent("m-0", "latest");
+    const batch = [
+      saved,
+      { ...messageEvent("duplicate-key"), dedupeKey: saved.dedupeKey },
+      ...fresh,
+      { ...messageEvent("duplicate-in-batch"), dedupeKey: "m-0" },
+      replacement,
+    ];
+    const expected = [replacement, ...fresh.slice(1)];
+    expect(db.insertRawEvents(batch)).toEqual({
+      insertedCount: expected.length,
+      insertedEvents: expected,
+      insertedRows: expected.map((event, i) => ({ rowId: i + 2, event })),
+      firstInsertedRowId: 2,
+      lastInsertedRowId: expected.length + 1,
+    });
+    const [first] = db.listRawEventsAfter(1, 1);
+    expect(JSON.parse(first.payload_json)).toEqual(replacement.payload);
+    expect(db.insertRawEvents(batch)).toEqual(db.insertRawEvents([]));
+    db.close();
+  });
+
+  it("rolls back earlier raw-event chunks if a later payload fails validation", () => {
+    const db = createDb();
+    const batch = Array.from({ length: 300 }, (_, i) => messageEvent(`m-${i}`));
+    expect(() =>
+      db.insertRawEvents([...batch, { ...messageEvent("invalid"), payload: {} }]),
+    ).toThrow("sourceMessageKey");
+    expect(db.listRawEvents()).toEqual([]);
     db.close();
   });
 
