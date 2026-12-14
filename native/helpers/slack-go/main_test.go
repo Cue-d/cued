@@ -68,7 +68,7 @@ func TestSlackCommands(t *testing.T) {
 	credentials := slackCredentials{Token: "xoxc-test", Cookie: "cookie-test"}
 
 	t.Run("authTest", func(t *testing.T) {
-		output := runCommandJSON[tSlackAuthTestResponse](t, runner, "authTest", authTestRequest{Credentials: credentials})
+		output := runCommandJSON[tSlackAuthTestResponse](t, runner, "authTest", commandRequest{Credentials: credentials})
 		if !output.OK || output.TeamID != "T123" || output.UserID != "U123" {
 			t.Fatalf("unexpected auth output: %+v", output)
 		}
@@ -78,7 +78,7 @@ func TestSlackCommands(t *testing.T) {
 	})
 
 	t.Run("listUsers", func(t *testing.T) {
-		output := runCommandJSON[listUsersResult](t, runner, "listUsers", listUsersRequest{
+		output := runCommandJSON[listUsersResult](t, runner, "listUsers", commandRequest{
 			Credentials: credentials,
 			Cursor:      "cursor-a",
 			Limit:       50,
@@ -92,7 +92,7 @@ func TestSlackCommands(t *testing.T) {
 	})
 
 	t.Run("listConversations", func(t *testing.T) {
-		output := runCommandJSON[listConversationsResult](t, runner, "listConversations", listConversationsRequest{
+		output := runCommandJSON[listConversationsResult](t, runner, "listConversations", commandRequest{
 			Credentials: credentials,
 			Types:       "im,mpim,private_channel,public_channel",
 			Cursor:      "cursor-b",
@@ -110,7 +110,7 @@ func TestSlackCommands(t *testing.T) {
 	})
 
 	t.Run("getConversationMembers", func(t *testing.T) {
-		output := runCommandJSON[conversationMembersResult](t, runner, "getConversationMembers", conversationMembersRequest{
+		output := runCommandJSON[conversationMembersResult](t, runner, "getConversationMembers", commandRequest{
 			Credentials: credentials,
 			Channel:     "C123",
 			Cursor:      "cursor-c",
@@ -125,7 +125,7 @@ func TestSlackCommands(t *testing.T) {
 	})
 
 	t.Run("getHistory", func(t *testing.T) {
-		output := runCommandJSON[messagesResult](t, runner, "getHistory", historyRequest{
+		output := runCommandJSON[messagesResult](t, runner, "getHistory", commandRequest{
 			Credentials: credentials,
 			Channel:     "C123",
 			Cursor:      "cursor-d",
@@ -141,7 +141,7 @@ func TestSlackCommands(t *testing.T) {
 	})
 
 	t.Run("getReplies", func(t *testing.T) {
-		output := runCommandJSON[messagesResult](t, runner, "getReplies", repliesRequest{
+		output := runCommandJSON[messagesResult](t, runner, "getReplies", commandRequest{
 			Credentials: credentials,
 			Channel:     "C123",
 			ThreadTS:    "1710000001.000100",

@@ -818,7 +818,7 @@ function buildCompleteSlackBackfillConversationProof(input: {
   };
 }
 
-export async function buildSlackSyncBundle(options?: {
+interface SlackSyncOptions {
   accountKey?: string;
   lastSyncAt?: number;
   sourceCursor?: unknown;
@@ -827,10 +827,21 @@ export async function buildSlackSyncBundle(options?: {
   conversationPageLimit?: number;
   messagesPageLimit?: number;
   apiPageBudget?: number;
-}): Promise<SyncBundle> {
-  const accountKey = options?.accountKey ?? process.env.CUED_ACCOUNT_KEY ?? "default";
-  const loadedAuth = options?.client ? null : loadSlackAuthFromKeychain(accountKey);
-  const client = options?.client ?? new SlackHelperClient(loadedAuth!);
+}
+
+export async function buildSlackSyncBundle(options: SlackSyncOptions = {}): Promise<SyncBundle> {
+  const accountKey = options.accountKey ?? process.env.CUED_ACCOUNT_KEY ?? "default";
+  const sync = (client: SlackTransport) => syncWorkspace(accountKey, client, options);
+  return options.client
+    ? sync(options.client)
+    : SlackHelperClient.withSync(loadSlackAuthFromKeychain(accountKey), sync);
+}
+
+async function syncWorkspace(
+  accountKey: string,
+  client: SlackTransport,
+  options: SlackSyncOptions,
+): Promise<SyncBundle> {
   const savedCursor = parseSlackSourceCursor(options?.sourceCursor);
   const syncProofState = parseSlackSyncProofState(options?.syncProofs);
   const previousLastSyncAt =
