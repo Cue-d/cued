@@ -54,23 +54,29 @@ export async function runAdapter(
     let stderr = "";
     let settled = false;
     const sleepDetector = new SleepInterruptionDetector();
-    let generation = 0;
-    let deadline = Date.now() + definition.workerTimeoutMs;
-    // Signal receive acknowledges messages before returning its bundle. Never kill
-    // a worker merely because the host sleeps: let it finish and persist its output.
+    // Signal may have acknowledged messages before returning its bundle. Pause
+    // the deadline during sleep and give the worker a fresh timeout on wake.
+    let timeout: NodeJS.Timeout | undefined;
+    const resetDeadline = () => {
+      clearTimeout(timeout);
+      if (!sleepDetector.sleeping) timeout = setTimeout(checkDeadline, definition.workerTimeoutMs);
+    };
+    const stopSleepWatch = sleepDetector.watch(resetDeadline);
+    const finish = () => {
+      settled = true;
+      clearTimeout(timeout);
+      stopSleepWatch();
+    };
     const checkDeadline = () => {
       if (settled) return;
+      // An overdue timeout can run before the first shared tick after wake.
+      const before = sleepDetector.generation;
       const interrupted = sleepDetector.check();
-      if (sleepDetector.sleeping || sleepDetector.generation !== generation) {
-        generation = sleepDetector.generation;
-        deadline = Date.now() + definition.workerTimeoutMs;
-      }
-      const remaining = deadline - Date.now();
-      if (remaining > 0 || sleepDetector.sleeping) {
-        timeout = setTimeout(checkDeadline, Math.max(1, Math.min(1_000, remaining)));
+      if (sleepDetector.sleeping || sleepDetector.generation !== before) {
+        resetDeadline();
         return;
       }
-      settled = true;
+      finish();
       killAdapterProcessTree(child.pid, () => child.kill("SIGKILL"));
       reject(
         interrupted
@@ -80,7 +86,7 @@ export async function runAdapter(
             ),
       );
     };
-    let timeout = setTimeout(checkDeadline, Math.min(1_000, definition.workerTimeoutMs));
+    resetDeadline();
 
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString("utf8");
@@ -94,16 +100,14 @@ export async function runAdapter(
       if (settled) {
         return;
       }
-      settled = true;
-      clearTimeout(timeout);
+      finish();
       reject(error);
     });
     child.on("close", (code) => {
       if (settled) {
         return;
       }
-      settled = true;
-      clearTimeout(timeout);
+      finish();
 
       if (code !== 0) {
         if (sleepDetector.check()) {

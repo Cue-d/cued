@@ -77,6 +77,11 @@ export class SyncInterruptedBySleep extends Error {
   }
 }
 
+// All in-flight syncs see the same host state. Sample once per second while any
+// watcher is active, retaining each operation's own start time and interruption history.
+const watchers = new Set<(state: HostSleepState | null) => void>();
+let sampleTimer: NodeJS.Timeout | undefined;
+
 /** Also detects suspension without a native host (standalone CLI, or a missed notification). */
 export class SleepInterruptionDetector {
   private lastTick = Date.now();
@@ -85,9 +90,28 @@ export class SleepInterruptionDetector {
   sleeping = false;
   generation = 0;
 
-  check(): boolean {
+  watch(onTransition?: () => void): () => void {
+    const sample = (state: HostSleepState | null) => {
+      const before = this.generation;
+      this.check(state);
+      if (this.generation !== before) onTransition?.();
+    };
+    watchers.add(sample);
+    sampleTimer ??= setInterval(() => {
+      const state = readHostSleepState();
+      for (const watcher of watchers) watcher(state);
+    }, 1_000);
+    return () => {
+      watchers.delete(sample);
+      if (!watchers.size) {
+        clearInterval(sampleTimer);
+        sampleTimer = undefined;
+      }
+    };
+  }
+
+  check(state = readHostSleepState()): boolean {
     const timestamp = Date.now();
-    const state = readHostSleepState();
     const sleeping = state?.sleeping === true;
     const resumed =
       state != null

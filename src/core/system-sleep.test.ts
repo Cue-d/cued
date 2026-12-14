@@ -41,6 +41,29 @@ describe("system sleep", () => {
     expect(detector.check()).toBe(true);
   });
 
+  it("shares one poll across active syncs while isolating their sleep histories", () => {
+    vi.useFakeTimers();
+    publish(false);
+    const early = new SleepInterruptionDetector();
+    const onTransition = vi.fn();
+    const stopEarly = early.watch(onTransition);
+    publish(true);
+    vi.advanceTimersByTime(1000);
+    publish(false, Date.now());
+    const late = new SleepInterruptionDetector();
+    const stopLate = late.watch();
+    readFile.mockClear();
+    vi.advanceTimersByTime(3000);
+    expect(readFile).toHaveBeenCalledTimes(3);
+    expect(onTransition).toHaveBeenCalledTimes(2);
+    expect(early.check()).toBe(true);
+    expect(late.check()).toBe(false);
+    stopEarly();
+    expect(vi.getTimerCount()).toBe(1);
+    stopLate();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("does not defer for an absent or dead host", () => {
     readFile.mockImplementation(() => {
       throw new Error("ENOENT");
