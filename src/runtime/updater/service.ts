@@ -508,7 +508,6 @@ async function requestShutdownForUpdate(db: CuedDatabase): Promise<void> {
 function backupDatabaseSnapshot(sourceDbPath: string, destinationPath: string): void {
   const backupDb = openSqliteDatabase(sourceDbPath);
   try {
-    rmSync(destinationPath, { force: true });
     backupDb.pragma("wal_checkpoint(FULL)");
     backupDb.exec(`VACUUM INTO ${sqlString(destinationPath)}`);
   } finally {
@@ -827,14 +826,17 @@ export async function installAvailableUpdate(db: CuedDatabase): Promise<InstallR
     const dbBackupPath = join(CUED_BACKUPS_DIR, `${backupStamp}.db`);
     const preflightDbPath = join(rollbackDir, "preflight.db");
 
-    mkdirSync(rollbackDir, { recursive: true, mode: 0o700 });
+    // Own the scratch files we clean up, even if two installs choose the same stamp.
+    mkdirSync(rollbackDir, { mode: 0o700 });
     mkdirSync(appBackupPath, { recursive: true, mode: 0o700 });
     execFileSync("rsync", ["-a", "--delete", `${installedAppPath}/`, `${appBackupPath}/`], {
       stdio: "ignore",
     });
     backupDatabaseSnapshot(CUED_DB_PATH, dbBackupPath);
     try {
-      backupDatabaseSnapshot(CUED_DB_PATH, preflightDbPath);
+      // Test the exact, closed rollback snapshot. APFS can share its pages until
+      // migration writes to the copy. Other filesystems fall back to a normal copy.
+      execFileSync("/bin/cp", ["-c", "--", dbBackupPath, preflightDbPath], { stdio: "ignore" });
       runPreflight(prepared.stagedAppPath, preflightDbPath);
     } finally {
       // The preflight copy only proves the new version can migrate the database. Rollback
