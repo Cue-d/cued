@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 
 type Json = Record<string, unknown>;
 
@@ -25,12 +25,44 @@ type IntegrationRow = {
 };
 
 const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-const cuedHome =
-  process.env.CUED_AUTH_SMOKE_HOME || mkdtempSync(join(tmpdir(), "cued-auth-smoke-"));
+// Treat overrides as parent directories. Cleanup owns only this run's fresh child.
+const smokeParent = resolve(process.env.CUED_AUTH_SMOKE_HOME || tmpdir());
+if (smokeParent.includes(delimiter)) {
+  throw new Error("Smoke parent cannot contain the PATH separator");
+}
+mkdirSync(smokeParent, { recursive: true, mode: 0o700 });
+const cuedHome = mkdtempSync(join(smokeParent, "cued-"));
 const shadowKeychainService = `so.cued.desktop.smoke.auth.${runId}`;
 // The smoke database is throwaway: never read or create the real Keychain database key.
-const smokeDbKey = process.env.CUED_DB_KEY || randomBytes(32).toString("hex");
+const smokeDbKey = randomBytes(32).toString("hex");
+// Inherited overrides such as CUED_SIGNAL_DIR can escape the throwaway home.
+const cliEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => !name.startsWith("CUED_")),
+);
 const cleanup = process.env.CUED_AUTH_SMOKE_KEEP_HOME !== "1";
+const bin = join(cuedHome, "smoke-bin");
+
+function prepareHelpers(): void {
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  // Slack requires a supported helper even with fake auth. No network commands are supported.
+  writeFileSync(
+    join(bin, "cued-slack-helper"),
+    `#!/bin/sh
+[ "$1" = version ] || exit 1
+echo '{"version":"0.1.0","protocolVersion":1}'
+`,
+    { mode: 0o700 },
+  );
+  // Refresh probes stored LinkedIn sessions. Only allow the CLI to delete our shadow items.
+  writeFileSync(
+    join(bin, "security"),
+    `#!/bin/sh
+[ "$1" = delete-generic-password ] && [ "$2" = -s ] && [ "$3" = "${shadowKeychainService}" ] || exit 44
+exec /usr/bin/security "$@"
+`,
+    { mode: 0o700 },
+  );
+}
 
 const cases: PlatformCase[] = [
   {
@@ -132,13 +164,18 @@ function extractJson(stdout: string): unknown {
 }
 
 function runCued(args: string[], extraEnv: Record<string, string> = {}): unknown {
-  const stdout = execFileSync("pnpm", ["exec", "tsx", "src/cli.ts", ...args], {
+  const stdout = execFileSync(process.execPath, ["--import", "tsx", "src/cli.ts", ...args], {
     cwd: process.cwd(),
     encoding: "utf8",
     env: {
-      ...process.env,
+      ...cliEnv,
+      PATH: `${bin}${delimiter}${process.env.PATH}`,
       CUED_HOME: cuedHome,
+      CUED_IMESSAGE_DB_PATH: join(cuedHome, "chat.db"),
+      CUED_SLACK_HELPER_BINARY: join(bin, "cued-slack-helper"),
       CUED_DB_KEY: smokeDbKey,
+      // Refresh must never auto-import accounts from the developer's running Slack app.
+      CUED_SLACK_APP_BINARY: "",
       ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -399,6 +436,9 @@ function smokePlatform(testCase: PlatformCase): void {
 
 try {
   log(`auth lifecycle smoke home: ${cuedHome}`);
+  prepareHelpers();
+  const telemetry = runCued(["telemetry", "disable"]) as Json;
+  assert(telemetry.enabled === false, "Smoke telemetry must be disabled");
   smokeNativeLocalRows();
   for (const testCase of cases) {
     smokePlatform(testCase);
