@@ -3341,10 +3341,11 @@ export class CuedDatabase {
 
     const timestamp = now();
     this.writeTransaction((tx) => {
+      // Status only uses the number of source accounts. Check this small table
+      // under the write lock so metadata refreshes need no message recount.
+      const count = this.sqlite.prepare("SELECT count(*) FROM source_accounts").pluck();
       for (const chunk of chunkArray(inputs, WRITE_BATCH_SIZE)) {
-        // Status only uses the number of source accounts. Check this small table
-        // under the write lock so metadata refreshes need no message recount.
-        const before = this.countRows(sourceAccounts);
+        const before = count.get();
         const result = tx
           .insert(sourceAccounts)
           .values(
@@ -3367,9 +3368,13 @@ export class CuedDatabase {
               metadataJson: sql`excluded.metadata_json`,
               updatedAt: timestamp,
             },
+            // updated_at tracks account changes. Sync freshness belongs to the checkpoint.
+            setWhere: sql`${sourceAccounts.displayName} IS NOT excluded.display_name
+              OR ${sourceAccounts.status} IS NOT excluded.status
+              OR ${sourceAccounts.metadataJson} IS NOT excluded.metadata_json`,
           })
           .run();
-        if (this.countRows(sourceAccounts) === before) {
+        if (result.changes > 0 && count.get() === before) {
           this.statusReadCache.recordUncountedWrite(result);
         }
       }

@@ -114,6 +114,10 @@ describe("status read cache", () => {
       db.upsertSourceAccount(account);
       const version = db.statusContentVersion();
       expect(db.getMenuBarOverview().sourceAccounts).toBe(1);
+      const changes = db.totalChanges();
+      db.upsertSourceAccount({ ...account, displayName: null, status: "active" });
+      expect(db.totalChanges()).toBe(changes);
+
       const id = db.queueSyncRun({ ...account, runType: "sync", trigger: "test" });
       expect(db.claimNextQueuedRun()?.id).toBe(id);
       db.updateRunProgress(id, { leaseMs: 1000 });
@@ -133,6 +137,14 @@ describe("status read cache", () => {
       db.finishRun(id);
       expect(db.statusContentVersion()).toBe(version);
       expect(db.getSourceAccountDisplayName("slack", "T1")).toBe("Renamed");
+
+      const named = { ...account, displayName: "Renamed", metadata: { team: 1 } };
+      const beforeBatch = db.totalChanges();
+      db.upsertSourceAccounts([named, named, { ...named, status: "paused" }]);
+      expect(db.totalChanges()).toBe(beforeBatch + 2);
+      expect(
+        db.sqliteHandle().prepare("SELECT status, metadata_json FROM source_accounts").get(),
+      ).toEqual({ status: "paused", metadata_json: '{"team":1}' });
 
       db.upsertSourceAccounts([account, { ...account, accountKey: "T2" }]);
       db.queueSyncRuns([{ ...account, runType: "sync", trigger: "test" }]);
