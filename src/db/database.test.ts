@@ -1296,6 +1296,16 @@ describe("CuedDatabase", () => {
     ).toEqual(expect.objectContaining({ id: runId, attempt: 1, owner_id: "daemon-a" }));
     expect(db.claimNextQueuedRun(["sync"], "ingesting")).toBeNull();
 
+    const claim = { ownerId: "daemon-a", attempt: 1 };
+    const changes = () => sqlite(db).prepare("SELECT total_changes() AS n").get();
+    const before = changes();
+    expect(db.checkIngestLease(runId, claim, 10_000)).toBe(true);
+    expect(changes()).toEqual(before);
+
+    sqlite(db).prepare("UPDATE sync_runs SET lease_expires_at = 1 WHERE id = ?").run(runId);
+    expect(db.checkIngestLease(runId, claim, 10_000)).toBe(true);
+    expect(db.claimNextQueuedRun(["sync"], "ingesting")).toBeNull();
+
     sqlite(db).prepare("UPDATE sync_runs SET lease_expires_at = 1 WHERE id = ?").run(runId);
     expect(
       db.claimNextQueuedRun(["sync"], "ingesting", {
@@ -1303,6 +1313,7 @@ describe("CuedDatabase", () => {
         leaseMs: 20_000,
       }),
     ).toEqual(expect.objectContaining({ id: runId, attempt: 2, owner_id: "daemon-b" }));
+    expect(db.checkIngestLease(runId, claim, 10_000)).toBe(false);
     expect(
       db.finishRun(runId, undefined, {
         ownerId: "daemon-a",

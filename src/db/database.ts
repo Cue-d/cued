@@ -3077,6 +3077,19 @@ export class CuedDatabase {
     return and(...predicates);
   }
 
+  // Ingestion checks ownership after every yield, often many times per second. Read the
+  // current claim each time, but only extend the lease once half its lifetime has elapsed.
+  checkIngestLease(runId: string, claim: SyncRunClaim, leaseMs: number): boolean {
+    const row = this.db
+      .select({ expiresAt: syncRuns.leaseExpiresAt })
+      .from(syncRuns)
+      .where(and(this.syncRunClaimPredicate(runId, claim), eq(syncRuns.status, "ingesting")))
+      .get();
+    if (!row) return false;
+    if (row.expiresAt != null && row.expiresAt > now() + leaseMs / 2) return true;
+    return this.updateRunProgress(runId, { claim, leaseMs });
+  }
+
   updateRunProgress(
     runId: string,
     input: { details?: unknown; leaseMs?: number; claim?: SyncRunClaim } = {},
