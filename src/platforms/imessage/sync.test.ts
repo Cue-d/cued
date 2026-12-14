@@ -45,6 +45,7 @@ describe("imessage worker loader resolution", () => {
     const attachmentRowIds = new Set(options?.attachmentRowIds ?? []);
 
     db.exec(`
+      BEGIN;
       CREATE TABLE handle (
         id TEXT NOT NULL,
         service TEXT NOT NULL
@@ -179,6 +180,7 @@ describe("imessage worker loader resolution", () => {
       }
     }
 
+    db.exec("COMMIT");
     db.close();
     return dbPath;
   }
