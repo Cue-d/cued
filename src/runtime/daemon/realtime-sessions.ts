@@ -1,28 +1,43 @@
 import process from "node:process";
 import { safeParseJsonRecord, safeParseJsonStringArray } from "../../db/codecs.js";
-import type { openCuedDatabase } from "../../db/database.js";
+import type { CuedDatabase } from "../../db/database.js";
 import { loadIntegrationSecret } from "../../platforms/core/secrets/keychain.js";
-import type { DiscordRealtimeStatus } from "../../platforms/discord/realtime/session.js";
+import type {
+  DiscordRealtimeSupervisorSessionInput as DiscordDesiredSession,
+  DiscordRealtimeStatus,
+} from "../../platforms/discord/realtime/session.js";
 import {
   hasLinkedInRealtimeSessionHeaders,
   loadLinkedInSessionSecret,
 } from "../../platforms/linkedin/auth/session-store.js";
-import type { LinkedInRealtimeStatus } from "../../platforms/linkedin/realtime/session.js";
+import type {
+  LinkedInRealtimeSupervisorSessionInput as LinkedInDesiredSession,
+  LinkedInRealtimeStatus,
+} from "../../platforms/linkedin/realtime/session.js";
 import {
   getSignalConfigDir,
   inspectSignalCli,
   isSignalCliVersionSupported,
   readSignalLinkedAccount,
 } from "../../platforms/signal/cli/binary.js";
-import type { SignalRealtimeStatus } from "../../platforms/signal/realtime/session.js";
+import type {
+  SignalRealtimeSupervisorSessionInput as SignalDesiredSession,
+  SignalRealtimeStatus,
+} from "../../platforms/signal/realtime/session.js";
 import { inspectSlackHelper } from "../../platforms/slack/helper/binary.js";
-import type { SlackRealtimeStatus } from "../../platforms/slack/realtime/session.js";
+import type {
+  SlackRealtimeSupervisorSessionInput as SlackDesiredSession,
+  SlackRealtimeStatus,
+} from "../../platforms/slack/realtime/session.js";
 import {
   getWhatsAppStoreDir,
   inspectWhatsAppHelper,
 } from "../../platforms/whatsapp/helper/binary.js";
 import { readWhatsAppHelperStatus } from "../../platforms/whatsapp/helper/status.js";
-import type { WhatsAppRealtimeStatus } from "../../platforms/whatsapp/realtime/session.js";
+import type {
+  WhatsAppRealtimeSupervisorSessionInput as WhatsAppDesiredSession,
+  WhatsAppRealtimeStatus,
+} from "../../platforms/whatsapp/realtime/session.js";
 import {
   DEFAULT_DISCORD_DM_POLL_MS,
   getDiscordRealtimeEnabled,
@@ -30,52 +45,7 @@ import {
   now,
 } from "./settings.js";
 
-type SignalDesiredSession = {
-  accountKey: string;
-  account: string;
-  cliPath: string;
-  configDir: string;
-};
-
-type DiscordDesiredSession = {
-  accountKey: string;
-  credentials: {
-    token: string;
-  };
-  dmPollIntervalMs?: number;
-};
-
-type SlackDesiredSession = {
-  accountKey: string;
-  helperPath: string;
-  credentials: {
-    token: string;
-    cookie: string;
-  };
-  pollIntervalMs?: number;
-  userRefreshMs?: number;
-  conversationLimit?: number;
-  messageLimit?: number;
-};
-
-type WhatsAppDesiredSession = {
-  accountKey: string;
-  helperPath: string;
-  storeDir: string;
-};
-
-type LinkedInDesiredSession = {
-  accountKey: string;
-  cookies: ReturnType<typeof loadLinkedInSessionSecret>["cookies"];
-  userAgent: string | null;
-  pageInstance: string;
-  xLiTrack: string;
-  serviceVersion: string | null;
-  realtimeQueryMap: string;
-  realtimeRecipeMap: string;
-};
-
-async function collectDesiredSignalSessions(db: ReturnType<typeof openCuedDatabase>): Promise<{
+async function collectDesiredSignalSessions(db: CuedDatabase): Promise<{
   desired: SignalDesiredSession[];
   degraded: Array<Omit<SignalRealtimeStatus, "platform">>;
 }> {
@@ -157,7 +127,7 @@ async function collectDesiredSignalSessions(db: ReturnType<typeof openCuedDataba
   return { desired, degraded };
 }
 
-async function collectDesiredDiscordSessions(db: ReturnType<typeof openCuedDatabase>): Promise<{
+async function collectDesiredDiscordSessions(db: CuedDatabase): Promise<{
   desired: DiscordDesiredSession[];
   degraded: Array<Omit<DiscordRealtimeStatus, "platform">>;
 }> {
@@ -221,11 +191,7 @@ async function collectDesiredDiscordSessions(db: ReturnType<typeof openCuedDatab
   return { desired, degraded };
 }
 
-function blockDiscordIntegration(
-  db: ReturnType<typeof openCuedDatabase>,
-  accountKey: string,
-  errorSummary: string,
-): void {
+function blockDiscordIntegration(db: CuedDatabase, accountKey: string, errorSummary: string): void {
   const integration = db.getIntegrationState("discord", accountKey);
   if (!integration) {
     return;
@@ -258,7 +224,7 @@ function blockDiscordIntegration(
   db.recordCheckpointError("discord", accountKey, errorSummary);
 }
 
-async function collectDesiredSlackSessions(db: ReturnType<typeof openCuedDatabase>): Promise<{
+async function collectDesiredSlackSessions(db: CuedDatabase): Promise<{
   desired: SlackDesiredSession[];
   degraded: Array<Omit<SlackRealtimeStatus, "platform">>;
 }> {
@@ -359,7 +325,7 @@ async function collectDesiredSlackSessions(db: ReturnType<typeof openCuedDatabas
   return { desired, degraded };
 }
 
-async function collectDesiredWhatsAppSessions(db: ReturnType<typeof openCuedDatabase>): Promise<{
+async function collectDesiredWhatsAppSessions(db: CuedDatabase): Promise<{
   desired: WhatsAppDesiredSession[];
   degraded: Array<Omit<WhatsAppRealtimeStatus, "platform">>;
 }> {
@@ -452,7 +418,7 @@ function readIntegrationAuthResult(metadataJson: string | null): Record<string, 
   }
 }
 
-async function collectDesiredLinkedInSessions(db: ReturnType<typeof openCuedDatabase>): Promise<{
+async function collectDesiredLinkedInSessions(db: CuedDatabase): Promise<{
   desired: LinkedInDesiredSession[];
   degraded: Array<Omit<LinkedInRealtimeStatus, "platform">>;
 }> {

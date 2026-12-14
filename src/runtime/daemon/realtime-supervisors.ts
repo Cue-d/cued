@@ -19,12 +19,6 @@ import {
 import { now } from "./settings.js";
 import type { AutoSyncPacing } from "./sync-pacing.js";
 
-const linkedInLogger = createLogger("linkedin");
-const discordLogger = createLogger("discord");
-const slackLogger = createLogger("slack");
-const signalLogger = createLogger("signal");
-const whatsAppLogger = createLogger("whatsapp");
-
 type RealtimeIngestHandlers = ReturnType<typeof createRealtimeIngest>;
 
 /** What the realtime supervisors read from the daemon that runs them. */
@@ -60,16 +54,16 @@ export function createRealtimeSupervisors(deps: RealtimeSupervisorsDeps) {
   } = deps;
   const lastSignalReconnectSyncQueuedAt = new Map<string, number>();
   const suppressNextSignalReconnectSync = new Set<string>();
-  let discordRealtimeReconcilePromise: Promise<void> | null = null;
-  let discordRealtimeReconcileQueued = false;
-  let linkedInRealtimeReconcilePromise: Promise<void> | null = null;
-  let linkedInRealtimeReconcileQueued = false;
-  let slackRealtimeReconcilePromise: Promise<void> | null = null;
-  let slackRealtimeReconcileQueued = false;
-  let signalRealtimeReconcilePromise: Promise<void> | null = null;
-  let signalRealtimeReconcileQueued = false;
-  let whatsAppRealtimeReconcilePromise: Promise<void> | null = null;
-  let whatsAppRealtimeReconcileQueued = false;
+
+  function queueReconnectSync(platform: AdapterPlatform, accountKey: string) {
+    queueNativeTriggeredSync(
+      db,
+      platform,
+      accountKey,
+      `${platform}_realtime_reconnected`,
+      schedulers.wakeIngest,
+    );
+  }
 
   const runSignalSyncExclusively = async <T>(
     accountKey: string,
@@ -86,7 +80,7 @@ export function createRealtimeSupervisors(deps: RealtimeSupervisorsDeps) {
     try {
       return await task();
     } finally {
-      requestSignalRealtimeReconcile();
+      reconcileRealtime.signal();
     }
   };
 
@@ -97,19 +91,10 @@ export function createRealtimeSupervisors(deps: RealtimeSupervisorsDeps) {
     },
     onAuthInvalidated: (accountKey, _status, reason) => {
       blockDiscordIntegration(db, accountKey, reason);
-      requestDiscordRealtimeReconcile();
+      reconcileRealtime.discord();
     },
     onConnected: (accountKey, _status, reconnected) => {
-      if (!reconnected) {
-        return;
-      }
-      queueNativeTriggeredSync(
-        db,
-        "discord",
-        accountKey,
-        "discord_realtime_reconnected",
-        schedulers.wakeIngest,
-      );
+      if (reconnected) queueReconnectSync("discord", accountKey);
     },
   });
   const slackRealtime = new SlackRealtimeSupervisor({
@@ -118,16 +103,7 @@ export function createRealtimeSupervisors(deps: RealtimeSupervisorsDeps) {
       void handleSlackRealtimeEvent(accountKey, event);
     },
     onConnected: (accountKey, _status, reconnected) => {
-      if (!reconnected) {
-        return;
-      }
-      queueNativeTriggeredSync(
-        db,
-        "slack",
-        accountKey,
-        "slack_realtime_reconnected",
-        schedulers.wakeIngest,
-      );
+      if (reconnected) queueReconnectSync("slack", accountKey);
     },
   });
   const linkedInRealtime = new LinkedInRealtimeSupervisor({
@@ -136,16 +112,7 @@ export function createRealtimeSupervisors(deps: RealtimeSupervisorsDeps) {
       void ingestLinkedInRealtimeEnvelope(accountKey, event, userEntityUrn);
     },
     onConnected: (accountKey, _status, reconnected) => {
-      if (!reconnected) {
-        return;
-      }
-      queueNativeTriggeredSync(
-        db,
-        "linkedin",
-        accountKey,
-        "linkedin_realtime_reconnected",
-        schedulers.wakeIngest,
-      );
+      if (reconnected) queueReconnectSync("linkedin", accountKey);
     },
   });
   const signalRealtime = new SignalRealtimeSupervisor({
@@ -167,174 +134,68 @@ export function createRealtimeSupervisors(deps: RealtimeSupervisorsDeps) {
         return;
       }
       lastSignalReconnectSyncQueuedAt.set(accountKey, queuedAt);
-      queueNativeTriggeredSync(
-        db,
-        "signal",
-        accountKey,
-        "signal_realtime_reconnected",
-        schedulers.wakeIngest,
-      );
+      queueReconnectSync("signal", accountKey);
     },
   });
   const whatsAppRealtime = new WhatsAppRealtimeSupervisor({
-    recoverMissingSession: () => requestWhatsAppRealtimeReconcile(),
+    recoverMissingSession: (): Promise<void> | undefined => reconcileRealtime.whatsapp(),
     onEvent: (accountKey, event) => {
       autoSyncPacing.reset(`whatsapp:${accountKey}`);
       void handleWhatsAppRealtimeEvent(accountKey, event);
     },
     onConnected: (accountKey, _status, reconnected) => {
-      if (!reconnected) {
-        return;
-      }
-      queueNativeTriggeredSync(
-        db,
-        "whatsapp",
-        accountKey,
-        "whatsapp_realtime_reconnected",
-        schedulers.wakeIngest,
-      );
+      if (reconnected) queueReconnectSync("whatsapp", accountKey);
     },
   });
 
-  const reconcileSlackRealtimeSessions = async () => {
-    const { desired, degraded } = await collectDesiredSlackSessions(db);
-    slackRealtime.reconcile(desired, degraded);
-  };
+  // Each platform runs independently. Overlapping requests share the active pass
+  // (WhatsApp recovery awaits it) and queue one fresh read after it settles.
+  function createReconciler<Desired, Degraded>(
+    platform: AdapterPlatform,
+    supervisor: {
+      stopAll(): void;
+      reconcile: (desired: Desired[], degraded: Degraded[]) => void;
+    },
+    collect: (db: CuedDatabase) => Promise<{ desired: Desired[]; degraded: Degraded[] }>,
+  ) {
+    const logger = createLogger(platform);
+    let active: Promise<void> | undefined;
+    let queued = false;
 
-  const reconcileDiscordRealtimeSessions = async () => {
-    const { desired, degraded } = await collectDesiredDiscordSessions(db);
-    discordRealtime.reconcile(desired, degraded);
-  };
-
-  const requestDiscordRealtimeReconcile = () => {
-    if (!shouldRunRealtimePlatform("discord")) {
-      discordRealtime.stopAll();
-      return;
-    }
-    if (discordRealtimeReconcilePromise) {
-      discordRealtimeReconcileQueued = true;
-      return;
-    }
-
-    discordRealtimeReconcilePromise = reconcileDiscordRealtimeSessions()
-      .catch((error) => {
-        discordLogger.warn("realtime reconcile failed", error);
-      })
-      .finally(() => {
-        discordRealtimeReconcilePromise = null;
-        if (discordRealtimeReconcileQueued) {
-          discordRealtimeReconcileQueued = false;
-          requestDiscordRealtimeReconcile();
-        }
-      });
-  };
-
-  const requestSlackRealtimeReconcile = () => {
-    if (!shouldRunRealtimePlatform("slack")) {
-      slackRealtime.stopAll();
-      return;
-    }
-    if (slackRealtimeReconcilePromise) {
-      slackRealtimeReconcileQueued = true;
-      return;
+    async function reconcile() {
+      const { desired, degraded } = await collect(db);
+      // Shutdown can stop the sessions while a helper is still responding.
+      if (shouldRunRealtimePlatform(platform)) supervisor.reconcile(desired, degraded);
     }
 
-    slackRealtimeReconcilePromise = reconcileSlackRealtimeSessions()
-      .catch((error) => {
-        slackLogger.warn("realtime reconcile failed", error);
-      })
-      .finally(() => {
-        slackRealtimeReconcilePromise = null;
-        if (slackRealtimeReconcileQueued) {
-          slackRealtimeReconcileQueued = false;
-          requestSlackRealtimeReconcile();
-        }
-      });
-  };
+    return function request(): Promise<void> | undefined {
+      if (!shouldRunRealtimePlatform(platform)) {
+        supervisor.stopAll();
+        return;
+      }
+      if (active) {
+        queued = true;
+        return active;
+      }
+      active = reconcile()
+        .catch((error) => logger.warn("realtime reconcile failed", error))
+        .finally(() => {
+          active = undefined;
+          if (queued) {
+            queued = false;
+            request();
+          }
+        });
+      return active;
+    };
+  }
 
-  const reconcileLinkedInRealtimeSessions = async () => {
-    const { desired, degraded } = await collectDesiredLinkedInSessions(db);
-    linkedInRealtime.reconcile(desired, degraded);
-  };
-
-  const requestLinkedInRealtimeReconcile = () => {
-    if (!shouldRunRealtimePlatform("linkedin")) {
-      linkedInRealtime.stopAll();
-      return;
-    }
-    if (linkedInRealtimeReconcilePromise) {
-      linkedInRealtimeReconcileQueued = true;
-      return;
-    }
-
-    linkedInRealtimeReconcilePromise = reconcileLinkedInRealtimeSessions()
-      .catch((error) => {
-        linkedInLogger.warn("realtime reconcile failed", error);
-      })
-      .finally(() => {
-        linkedInRealtimeReconcilePromise = null;
-        if (linkedInRealtimeReconcileQueued) {
-          linkedInRealtimeReconcileQueued = false;
-          requestLinkedInRealtimeReconcile();
-        }
-      });
-  };
-
-  const reconcileSignalRealtimeSessions = async () => {
-    const { desired, degraded } = await collectDesiredSignalSessions(db);
-    signalRealtime.reconcile(desired, degraded);
-  };
-
-  const requestSignalRealtimeReconcile = () => {
-    if (!shouldRunRealtimePlatform("signal")) {
-      signalRealtime.stopAll();
-      return;
-    }
-    if (signalRealtimeReconcilePromise) {
-      signalRealtimeReconcileQueued = true;
-      return;
-    }
-
-    signalRealtimeReconcilePromise = reconcileSignalRealtimeSessions()
-      .catch((error) => {
-        signalLogger.warn("realtime reconcile failed", error);
-      })
-      .finally(() => {
-        signalRealtimeReconcilePromise = null;
-        if (signalRealtimeReconcileQueued) {
-          signalRealtimeReconcileQueued = false;
-          requestSignalRealtimeReconcile();
-        }
-      });
-  };
-
-  const reconcileWhatsAppRealtimeSessions = async () => {
-    const { desired, degraded } = await collectDesiredWhatsAppSessions(db);
-    whatsAppRealtime.reconcile(desired, degraded);
-  };
-
-  const requestWhatsAppRealtimeReconcile = () => {
-    if (!shouldRunRealtimePlatform("whatsapp")) {
-      whatsAppRealtime.stopAll();
-      return;
-    }
-    if (whatsAppRealtimeReconcilePromise) {
-      whatsAppRealtimeReconcileQueued = true;
-      return whatsAppRealtimeReconcilePromise;
-    }
-
-    whatsAppRealtimeReconcilePromise = reconcileWhatsAppRealtimeSessions()
-      .catch((error) => {
-        whatsAppLogger.warn("realtime reconcile failed", error);
-      })
-      .finally(() => {
-        whatsAppRealtimeReconcilePromise = null;
-        if (whatsAppRealtimeReconcileQueued) {
-          whatsAppRealtimeReconcileQueued = false;
-          requestWhatsAppRealtimeReconcile();
-        }
-      });
-    return whatsAppRealtimeReconcilePromise;
+  const reconcileRealtime = {
+    discord: createReconciler("discord", discordRealtime, collectDesiredDiscordSessions),
+    slack: createReconciler("slack", slackRealtime, collectDesiredSlackSessions),
+    linkedin: createReconciler("linkedin", linkedInRealtime, collectDesiredLinkedInSessions),
+    signal: createReconciler("signal", signalRealtime, collectDesiredSignalSessions),
+    whatsapp: createReconciler("whatsapp", whatsAppRealtime, collectDesiredWhatsAppSessions),
   };
 
   return {
@@ -343,11 +204,10 @@ export function createRealtimeSupervisors(deps: RealtimeSupervisorsDeps) {
     linkedInRealtime,
     signalRealtime,
     whatsAppRealtime,
-    requestDiscordRealtimeReconcile,
-    requestSlackRealtimeReconcile,
-    requestLinkedInRealtimeReconcile,
-    requestSignalRealtimeReconcile,
-    requestWhatsAppRealtimeReconcile,
+    reconcileRealtime,
+    requestAllRealtimeReconciles() {
+      for (const request of Object.values(reconcileRealtime)) request();
+    },
     runSignalSyncExclusively,
   };
 }

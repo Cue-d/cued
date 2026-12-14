@@ -376,17 +376,15 @@ export async function runDaemon(): Promise<void> {
     linkedInRealtime,
     signalRealtime,
     whatsAppRealtime,
-    requestDiscordRealtimeReconcile,
-    requestSlackRealtimeReconcile,
-    requestLinkedInRealtimeReconcile,
-    requestSignalRealtimeReconcile,
-    requestWhatsAppRealtimeReconcile,
+    reconcileRealtime,
+    requestAllRealtimeReconciles,
     runSignalSyncExclusively,
   } = createRealtimeSupervisors({
     db,
     schedulers,
     autoSyncPacing,
-    shouldRunRealtimePlatform,
+    shouldRunRealtimePlatform: (platform) =>
+      !shutdownInitiated && !isUpdateShutdownRequested && shouldRunRealtimePlatform(platform),
     signalReconnectSyncCooldownMs,
     // The ingest handlers are created further down, once projection and search indexing exist.
     // Supervisors only call them for session events, which start after the daemon is listening.
@@ -866,11 +864,7 @@ export async function runDaemon(): Promise<void> {
         reconcileLocalWatchers();
       }
       queueAutoSyncRuns("daemon_start");
-      requestDiscordRealtimeReconcile();
-      requestSlackRealtimeReconcile();
-      requestLinkedInRealtimeReconcile();
-      requestSignalRealtimeReconcile();
-      requestWhatsAppRealtimeReconcile();
+      requestAllRealtimeReconciles();
       if (db.getProjectionBacklog().pending_raw_events > 0) {
         queueProjectionRun("daemon_bootstrap_backlog", undefined, { delayMs: 0 });
       }
@@ -1346,7 +1340,7 @@ export async function runDaemon(): Promise<void> {
         runClaim,
       );
       if (platform === "signal") {
-        requestSignalRealtimeReconcile();
+        reconcileRealtime.signal();
       }
       const originTrigger =
         typeof runDetails?.originTrigger === "string"
@@ -1460,7 +1454,7 @@ export async function runDaemon(): Promise<void> {
           currentRun.account_key ?? getDefaultAccountKeyForPlatform("discord"),
           errorMessage,
         );
-        requestDiscordRealtimeReconcile();
+        reconcileRealtime.discord();
       }
       if (isAdapterAuthInvalidation(currentRun.platform, error)) {
         invalidateIntegrationAuth(
@@ -1472,13 +1466,13 @@ export async function runDaemon(): Promise<void> {
             reason: `${currentRun.platform}_auth_invalidated`,
           },
         );
-        if (currentRun.platform === "linkedin") requestLinkedInRealtimeReconcile();
-        if (currentRun.platform === "slack") requestSlackRealtimeReconcile();
+        if (currentRun.platform === "linkedin") reconcileRealtime.linkedin();
+        if (currentRun.platform === "slack") reconcileRealtime.slack();
         requestMenuBarStatusWrite(`${currentRun.platform}_auth_invalidated`);
       }
       db.failRun(currentRun.id, errorMessage, undefined, null, runClaim);
       if (currentRun.platform === "signal") {
-        requestSignalRealtimeReconcile();
+        reconcileRealtime.signal();
       }
       const failureProperties = {
         component: "sync",
@@ -1625,13 +1619,6 @@ export async function runDaemon(): Promise<void> {
   });
   syncRunMaintenance.start();
 
-  const requestAllRealtimeReconciles = () => {
-    requestDiscordRealtimeReconcile();
-    requestSlackRealtimeReconcile();
-    requestLinkedInRealtimeReconcile();
-    requestSignalRealtimeReconcile();
-    requestWhatsAppRealtimeReconcile();
-  };
   const recheckLocalAccessForManualSync = async (source: string | undefined) => {
     if (localSyncSourcesToRecheck(db, source).length === 0) {
       return;
