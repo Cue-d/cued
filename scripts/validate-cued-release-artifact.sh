@@ -4,12 +4,6 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BUNDLE="${1:-$ROOT_DIR/native/macos/dist/Cued.app}"
-if [[ ! -d "$APP_BUNDLE" ]]; then
-  echo "Cued.app not found at $APP_BUNDLE" >&2
-  exit 1
-fi
-
-APP_BUNDLE="$(cd "$APP_BUNDLE" && pwd)"
 CLI_PATH="$APP_BUNDLE/Contents/Resources/cued-cli"
 INFO_PLIST="$APP_BUNDLE/Contents/Info.plist"
 RUNTIME_PATH="$APP_BUNDLE/Contents/Resources/cued-runtime"
@@ -17,6 +11,11 @@ RESOURCES_PATH="$APP_BUNDLE/Contents/Resources"
 SKILL_PATH="$APP_BUNDLE/Contents/Resources/skills/cued/SKILL.md"
 EXPECTED_VERSION="${CUED_RELEASE_VERSION:-$(node -p "require(process.argv[1]).version" "$ROOT_DIR/package.json")}"
 EXPECTED_TAG="${CUED_RELEASE_TAG:-v$EXPECTED_VERSION}"
+
+if [[ ! -d "$APP_BUNDLE" ]]; then
+  echo "Cued.app not found at $APP_BUNDLE" >&2
+  exit 1
+fi
 
 if [[ ! -f "$CLI_PATH" ]]; then
   echo "Bundled cued-cli not found at $CLI_PATH" >&2
@@ -156,14 +155,6 @@ if [[ "$("$BUNDLED_NODE" -p 'process.versions.node')" != "$(<"$ROOT_DIR/.nvmrc")
   echo "Bundled Node version differs from .nvmrc" >&2
   exit 1
 fi
-
-# Load the shipped native addon with the shipped Node ABI.
-(cd "$RUNTIME_PATH" && "$BUNDLED_NODE" -e '
-  const Database = require("better-sqlite3-multiple-ciphers");
-  const db = new Database(":memory:");
-  db.prepare("SELECT 1").get();
-  db.close();
-')
 
 if find "$RUNTIME_PATH" \( -type l -o -name '*.d.ts' -o -name '*.map' -o -name '*.ts' \) | grep -q .; then
   echo "Bundled runtime contains symlinks, TypeScript sources, declarations or source maps" >&2

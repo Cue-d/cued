@@ -45,6 +45,7 @@ describe("imessage worker loader resolution", () => {
     const attachmentRowIds = new Set(options?.attachmentRowIds ?? []);
 
     db.exec(`
+      BEGIN;
       CREATE TABLE handle (
         id TEXT NOT NULL,
         service TEXT NOT NULL
@@ -143,8 +144,6 @@ describe("imessage worker loader resolution", () => {
       "INSERT INTO message_attachment_join (message_id, attachment_id) VALUES (?, ?)",
     );
 
-    // Seed the fixture in one transaction to avoid a disk sync per row on CI.
-    db.exec("BEGIN");
     for (let index = 1; index <= messageCount; index += 1) {
       insertMessage.run(
         `message-${index}`,
