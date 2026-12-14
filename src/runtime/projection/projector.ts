@@ -754,27 +754,6 @@ function mergeProjectionChangeSet(target: ProjectionChangeSet, source: Projectio
   target.touchedReactions ||= source.touchedReactions;
 }
 
-function buildOverview(db: CuedDatabase): {
-  contacts: number;
-  conversations: number;
-  messages: number;
-  rawEvents: number;
-} {
-  return db.getProjectionOverview();
-}
-
-function emptyProjectionOverview(): Pick<
-  ProjectionOverview,
-  "contacts" | "conversations" | "messages" | "rawEvents"
-> {
-  return {
-    contacts: 0,
-    conversations: 0,
-    messages: 0,
-    rawEvents: 0,
-  };
-}
-
 function syncContactNameCache(
   conn: LocalDbExecutor,
   cache: ProjectionCache,
@@ -2370,29 +2349,6 @@ function finalizeDeferredProjection(
   }
 }
 
-function summarizeResult(
-  db: CuedDatabase,
-  appliedRawEvents: number,
-  projectionWatermark: number,
-  rangeStartRowId: number | null,
-  rangeEndRowId: number | null,
-  completed: boolean,
-  nextStartRowId: number | null,
-  options: { includeOverview?: boolean } = {},
-): ProjectionRangeResult {
-  const overview =
-    options.includeOverview === false ? emptyProjectionOverview() : buildOverview(db);
-  return {
-    ...overview,
-    appliedRawEvents,
-    projectionWatermark,
-    completed,
-    nextStartRowId,
-    rangeStartRowId,
-    rangeEndRowId,
-  };
-}
-
 function projectEventBatch(
   db: CuedDatabase,
   input: {
@@ -2400,11 +2356,10 @@ function projectEventBatch(
     rawEvents: RawEventRow[];
     projectionWatermark: number | null;
     lastRebuildAt?: number | null;
-    resetCache?: boolean;
     clearState?: boolean;
   },
 ): number {
-  const storedCache = input.resetCache ? resetProjectionCache(db) : getProjectionCache(db);
+  const storedCache = input.clearState ? resetProjectionCache(db) : getProjectionCache(db);
   const batchCache = createProjectionCacheOverlay(storedCache);
   const cache = batchCache.cache;
   const changes = createProjectionChangeSet();
@@ -2543,240 +2498,129 @@ function projectEventBatch(
   return shapedEvents.length - projectionFailures.length;
 }
 
-function projectRangeInternal(
+type ProjectionRange = {
+  startRowId: number;
+  endRowId: number;
+  includeOverview?: boolean;
+};
+
+function rangeOverview(db: CuedDatabase, includeOverview = true) {
+  return includeOverview
+    ? db.getProjectionOverview()
+    : { contacts: 0, conversations: 0, messages: 0, rawEvents: 0 };
+}
+
+// Keep table counts out of the batch loop. Only the final result needs them.
+function projectRangeBatch(
   db: CuedDatabase,
-  input: {
-    mode: ProjectionMode;
-    startRowId: number;
-    endRowId: number;
-    limit?: number;
-    includeOverview?: boolean;
-  },
-): ProjectionRangeResult {
-  if (input.endRowId < input.startRowId) {
-    const projection = db.getProjectionState();
-    return summarizeResult(db, 0, projection.projection_watermark, null, null, true, null, {
-      includeOverview: input.includeOverview,
-    });
+  mode: "realtime" | "deferred",
+  startRowId: number,
+  endRowId: number,
+  limit?: number,
+) {
+  const watermark = db.getProjectionState().projection_watermark;
+  const rawEvents =
+    startRowId <= endRowId ? db.listRawEventsInRange(startRowId, endRowId, limit) : [];
+  const last = rawEvents.at(-1);
+  if (!last) {
+    return { appliedRawEvents: 0, projectionWatermark: watermark, nextStartRowId: null };
   }
 
-  const currentProjectionState = db.getProjectionState();
-  const rawEvents = db.listRawEventsInRange(input.startRowId, input.endRowId, input.limit);
-  if (rawEvents.length === 0) {
-    return summarizeResult(
-      db,
-      0,
-      currentProjectionState.projection_watermark,
-      input.startRowId,
-      input.endRowId,
-      true,
-      null,
-      { includeOverview: input.includeOverview },
-    );
-  }
-
-  const appliedEndRowId = rawEvents[rawEvents.length - 1]!.rowid;
-  const completed = appliedEndRowId >= input.endRowId;
-  const nextStartRowId = completed ? null : appliedEndRowId + 1;
-  const deferredProjectionWatermark = Math.max(
-    currentProjectionState.projection_watermark,
-    appliedEndRowId,
-  );
-  const committedProjectionWatermark =
-    input.mode === "realtime"
-      ? input.startRowId === currentProjectionState.projection_watermark + 1
-        ? deferredProjectionWatermark
-        : null
-      : deferredProjectionWatermark;
-  const projectedEventCount = projectEventBatch(db, {
-    mode: input.mode,
-    rawEvents,
-    projectionWatermark: committedProjectionWatermark,
-    lastRebuildAt: input.mode === "rebuild" ? Date.now() : undefined,
-  });
-
-  const projectionWatermark =
-    committedProjectionWatermark ?? db.getProjectionState().projection_watermark;
-
-  return summarizeResult(
-    db,
-    projectedEventCount,
-    projectionWatermark,
-    input.startRowId,
-    input.endRowId,
-    completed,
-    nextStartRowId,
-    { includeOverview: input.includeOverview },
-  );
+  // Realtime work can arrive ahead of a gap. Leave those rows for deferred catchup.
+  const commit = mode === "deferred" || startRowId === watermark + 1;
+  const projectionWatermark = commit ? Math.max(watermark, last.rowid) : null;
+  const appliedRawEvents = projectEventBatch(db, { mode, rawEvents, projectionWatermark });
+  return {
+    appliedRawEvents,
+    projectionWatermark: projectionWatermark ?? db.getProjectionState().projection_watermark,
+    nextStartRowId: last.rowid < endRowId ? last.rowid + 1 : null,
+  };
 }
 
 export function projectRealtimeRange(
   db: CuedDatabase,
-  options: {
-    startRowId: number;
-    endRowId: number;
-    batchSize?: number;
-    includeOverview?: boolean;
-  },
+  options: ProjectionRange & { batchSize?: number },
 ): ProjectionRangeResult {
-  let currentStartRowId = options.startRowId;
-  let lastResult = summarizeResult(
-    db,
-    0,
-    db.getProjectionState().projection_watermark,
-    null,
-    null,
-    true,
-    null,
-    { includeOverview: options.includeOverview },
-  );
-  while (currentStartRowId <= options.endRowId) {
-    const result = projectRangeInternal(db, {
-      mode: "realtime",
-      startRowId: currentStartRowId,
-      endRowId: options.endRowId,
-      limit: options.batchSize,
-      includeOverview: options.includeOverview,
-    });
-    lastResult = {
-      ...result,
-      appliedRawEvents: lastResult.appliedRawEvents + result.appliedRawEvents,
-      rangeStartRowId: options.startRowId,
-      rangeEndRowId: options.endRowId,
-    };
-    if (result.completed || result.nextStartRowId == null) {
-      break;
-    }
-    currentStartRowId = result.nextStartRowId;
+  const { startRowId, endRowId, batchSize } = options;
+  let batch = projectRangeBatch(db, "realtime", startRowId, endRowId, batchSize);
+  let appliedRawEvents = batch.appliedRawEvents;
+  while (batch.nextStartRowId !== null) {
+    batch = projectRangeBatch(db, "realtime", batch.nextStartRowId, endRowId, batchSize);
+    appliedRawEvents += batch.appliedRawEvents;
   }
   return {
-    ...lastResult,
+    ...rangeOverview(db, options.includeOverview),
+    appliedRawEvents,
+    projectionWatermark: batch.projectionWatermark,
     completed: true,
     nextStartRowId: null,
-    rangeStartRowId: options.startRowId,
-    rangeEndRowId: options.endRowId,
+    rangeStartRowId: startRowId,
+    rangeEndRowId: endRowId,
   };
 }
 
 export function projectDeferredRange(
   db: CuedDatabase,
-  options: {
-    startRowId: number;
-    endRowId: number;
-    limit?: number;
-    includeOverview?: boolean;
-  },
+  options: ProjectionRange & { limit?: number },
 ): ProjectionRangeResult {
-  return projectRangeInternal(db, {
-    mode: "deferred",
-    startRowId: options.startRowId,
-    endRowId: options.endRowId,
-    limit: options.limit,
-    includeOverview: options.includeOverview,
-  });
+  const { startRowId, endRowId, limit } = options;
+  const batch = projectRangeBatch(db, "deferred", startRowId, endRowId, limit);
+  return {
+    ...rangeOverview(db, options.includeOverview),
+    ...batch,
+    completed: batch.nextStartRowId === null,
+    rangeStartRowId: endRowId < startRowId ? null : startRowId,
+    rangeEndRowId: endRowId < startRowId ? null : endRowId,
+  };
 }
 
 export function projectPendingRawEvents(
   db: CuedDatabase,
-  options?: {
-    limit?: number;
-  },
+  options?: { limit?: number },
 ): ProjectionOverview {
   const backlog = db.getProjectionBacklog();
   if (backlog.pending_raw_events === 0) {
-    const result = summarizeResult(db, 0, backlog.projection_watermark, null, null, true, null);
     return {
-      contacts: result.contacts,
-      conversations: result.conversations,
-      messages: result.messages,
-      rawEvents: result.rawEvents,
-      appliedRawEvents: result.appliedRawEvents,
-      projectionWatermark: result.projectionWatermark,
+      ...db.getProjectionOverview(),
+      appliedRawEvents: 0,
+      projectionWatermark: backlog.projection_watermark,
     };
   }
-
-  const result = projectDeferredRange(db, {
-    startRowId: backlog.projection_watermark + 1,
-    endRowId: backlog.max_raw_event_rowid,
-    limit: options?.limit,
-  });
-
-  return {
-    contacts: result.contacts,
-    conversations: result.conversations,
-    messages: result.messages,
-    rawEvents: result.rawEvents,
-    appliedRawEvents: result.appliedRawEvents,
-    projectionWatermark: result.projectionWatermark,
-  };
+  const { appliedRawEvents, projectionWatermark } = projectRangeBatch(
+    db,
+    "deferred",
+    backlog.projection_watermark + 1,
+    backlog.max_raw_event_rowid,
+    options?.limit,
+  );
+  return { ...db.getProjectionOverview(), appliedRawEvents, projectionWatermark };
 }
 
 export function rebuildProjectedState(
   db: CuedDatabase,
-  options: {
-    limit?: number;
-  } = {},
+  options: { limit?: number } = {},
 ): ProjectionOverview {
   const batchSize =
     options.limit != null && Number.isFinite(options.limit) && options.limit > 0
       ? Math.trunc(options.limit)
       : Number.MAX_SAFE_INTEGER;
-  const firstRawEvents = db.listRawEventsAfter(0, batchSize);
-  if (firstRawEvents.length === 0) {
-    projectEventBatch(db, {
-      mode: "rebuild",
-      rawEvents: [],
-      projectionWatermark: 0,
-      lastRebuildAt: Date.now(),
-      resetCache: true,
-      clearState: true,
-    });
-    const result = summarizeResult(db, 0, 0, null, null, true, null);
-    return {
-      contacts: result.contacts,
-      conversations: result.conversations,
-      messages: result.messages,
-      rawEvents: result.rawEvents,
-      appliedRawEvents: result.appliedRawEvents,
-      projectionWatermark: result.projectionWatermark,
-    };
-  }
-
+  let rawEvents = db.listRawEventsAfter(0, batchSize);
   const lastRebuildAt = Date.now();
-  let rawEvents = firstRawEvents;
   let appliedRawEvents = 0;
   let projectionWatermark = 0;
-  let clearState = true;
-  while (rawEvents.length > 0) {
-    projectionWatermark = rawEvents[rawEvents.length - 1]!.rowid;
+  // An empty rebuild must still clear stale projection rows and the corresponding cache.
+  do {
+    projectionWatermark = rawEvents.at(-1)?.rowid ?? 0;
     projectEventBatch(db, {
       mode: "rebuild",
       rawEvents,
       projectionWatermark,
       lastRebuildAt,
-      resetCache: clearState,
-      clearState,
+      clearState: appliedRawEvents === 0,
     });
     appliedRawEvents += rawEvents.length;
-    clearState = false;
+    if (rawEvents.length === 0) break;
     rawEvents = db.listRawEventsAfter(projectionWatermark, batchSize);
-  }
-
-  const result = summarizeResult(
-    db,
-    appliedRawEvents,
-    projectionWatermark,
-    1,
-    projectionWatermark,
-    true,
-    null,
-  );
-  return {
-    contacts: result.contacts,
-    conversations: result.conversations,
-    messages: result.messages,
-    rawEvents: result.rawEvents,
-    appliedRawEvents: result.appliedRawEvents,
-    projectionWatermark: result.projectionWatermark,
-  };
+  } while (rawEvents.length > 0);
+  return { ...db.getProjectionOverview(), appliedRawEvents, projectionWatermark };
 }
