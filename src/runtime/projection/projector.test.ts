@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sql } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
-import { CuedDatabase } from "../../db/database.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CuedDatabase, type RawEventInput } from "../../db/database.js";
 import {
   projectDeferredRange,
   projectPendingRawEvents,
@@ -1659,153 +1659,8 @@ describe("projector", () => {
     db.close();
   });
 
-  it("projects new raw events incrementally without clearing canonical tables", () => {
-    const db = createDb();
-
-    db.insertRawEvent({
-      id: "contacts-ava",
-      platform: "contacts",
-      accountKey: "local",
-      entityKind: "contact",
-      eventKind: "observed",
-      observedAt: 10,
-      dedupeKey: "contacts:ava",
-      payload: {
-        sourceEntityKey: "contacts:ava",
-        fields: { display_name: "Ava Chen" },
-        handles: [{ type: "email", value: "ava@cued.com", deterministic: true }],
-      },
-      sourceVersion: "contacts-v1",
-    });
-
-    expect(projectPendingRawEvents(db)).toEqual({
-      contacts: 1,
-      conversations: 0,
-      messages: 0,
-      rawEvents: 1,
-      appliedRawEvents: 1,
-      projectionWatermark: 1,
-    });
-
-    db.insertRawEvent({
-      id: "conversation-1",
-      platform: "linkedin",
-      accountKey: "default",
-      entityKind: "conversation",
-      eventKind: "observed",
-      observedAt: 20,
-      dedupeKey: "linkedin:thread-1",
-      payload: {
-        sourceConversationKey: "thread-1",
-        conversationType: "dm",
-        service: "linkedin",
-        participants: [{ sourceEntityKey: "contacts:ava" }],
-      },
-      sourceVersion: "linkedin-v1",
-    });
-    db.insertRawEvent({
-      id: "message-1",
-      platform: "linkedin",
-      accountKey: "default",
-      entityKind: "message",
-      eventKind: "created",
-      observedAt: 30,
-      dedupeKey: "linkedin:msg-1",
-      payload: {
-        sourceMessageKey: "msg-1",
-        sourceConversationKey: "thread-1",
-        senderSourceKey: "contacts:ava",
-        sentAt: 25,
-        content: "incremental projection",
-        service: "linkedin",
-        isFromMe: false,
-      },
-      sourceVersion: "linkedin-v1",
-    });
-
-    expect(projectPendingRawEvents(db)).toEqual({
-      contacts: 1,
-      conversations: 1,
-      messages: 1,
-      rawEvents: 3,
-      appliedRawEvents: 2,
-      projectionWatermark: 3,
-    });
-
-    expect(projectPendingRawEvents(db)).toEqual({
-      contacts: 1,
-      conversations: 1,
-      messages: 1,
-      rawEvents: 3,
-      appliedRawEvents: 0,
-      projectionWatermark: 3,
-    });
-
-    const rows = db.orm().all<{ count: number }>(sql`SELECT COUNT(*) as count FROM messages`);
-    expect(rows).toEqual([{ count: 1 }]);
-
-    db.close();
-  });
-
-  it("supports batch-limited incremental projection", () => {
-    const db = createDb();
-
-    db.insertRawEvent({
-      id: "contact-1",
-      platform: "contacts",
-      accountKey: "local",
-      entityKind: "contact",
-      eventKind: "observed",
-      observedAt: 1,
-      dedupeKey: "contacts:one",
-      payload: {
-        sourceEntityKey: "contacts:one",
-        fields: { display_name: "One" },
-        handles: [{ type: "email", value: "one@example.com", deterministic: true }],
-      },
-      sourceVersion: "contacts-v1",
-    });
-    db.insertRawEvent({
-      id: "contact-2",
-      platform: "contacts",
-      accountKey: "local",
-      entityKind: "contact",
-      eventKind: "observed",
-      observedAt: 2,
-      dedupeKey: "contacts:two",
-      payload: {
-        sourceEntityKey: "contacts:two",
-        fields: { display_name: "Two" },
-        handles: [{ type: "email", value: "two@example.com", deterministic: true }],
-      },
-      sourceVersion: "contacts-v1",
-    });
-
-    expect(projectPendingRawEvents(db, { limit: 1 })).toEqual({
-      contacts: 1,
-      conversations: 0,
-      messages: 0,
-      rawEvents: 2,
-      appliedRawEvents: 1,
-      projectionWatermark: 1,
-    });
-
-    expect(projectPendingRawEvents(db, { limit: 1 })).toEqual({
-      contacts: 2,
-      conversations: 0,
-      messages: 0,
-      rawEvents: 2,
-      appliedRawEvents: 1,
-      projectionWatermark: 2,
-    });
-
-    db.close();
-  });
-
-  it("keeps inserted-range projection canonical before deferred catchup reruns", () => {
-    const db = createDb();
-
-    const insertResult = db.insertRawEvents([
+  function threadEvents(): RawEventInput[] {
+    return [
       {
         id: "contact-hot-path",
         platform: "contacts",
@@ -1854,87 +1709,117 @@ describe("projector", () => {
         },
         sourceVersion: "test-v1",
       },
-    ]);
+    ];
+  }
 
-    projectRealtimeRange(db, {
+  it("clears stale projections even when a rebuild has no input", () => {
+    const db = createDb();
+    db.insertRawEvents(threadEvents());
+    expect(projectPendingRawEvents(db).messages).toBe(1);
+    db.orm().run(sql`DELETE FROM raw_events`);
+    expect(rebuildProjectedState(db)).toMatchObject({
+      contacts: 0,
+      conversations: 0,
+      messages: 0,
+      appliedRawEvents: 0,
+    });
+    db.close();
+  });
+
+  it("resumes limited batches without clearing prior projections or replaying completed rows", () => {
+    const db = createDb();
+    const [contact, ...thread] = threadEvents();
+    db.insertRawEvent(contact);
+    expect(projectPendingRawEvents(db)).toEqual({
+      contacts: 1,
+      conversations: 0,
+      messages: 0,
+      rawEvents: 1,
+      appliedRawEvents: 1,
+      projectionWatermark: 1,
+    });
+    db.insertRawEvents(thread);
+    expect(projectPendingRawEvents(db, { limit: 1 })).toEqual({
+      contacts: 1,
+      conversations: 1,
+      messages: 0,
+      rawEvents: 3,
+      appliedRawEvents: 1,
+      projectionWatermark: 2,
+    });
+    const finished = projectPendingRawEvents(db);
+    expect(finished).toEqual({
+      contacts: 1,
+      conversations: 1,
+      messages: 1,
+      rawEvents: 3,
+      appliedRawEvents: 1,
+      projectionWatermark: 3,
+    });
+    expect(projectPendingRawEvents(db)).toEqual({ ...finished, appliedRawEvents: 0 });
+    db.close();
+  });
+
+  it("scans overview tables once per requested range and never on the realtime hot path", () => {
+    const db = createDb();
+    db.insertRawEvents(threadEvents());
+    const range = { startRowId: 1, endRowId: 3, batchSize: 1 };
+    const overview = vi.spyOn(db, "getProjectionOverview");
+    expect(projectRealtimeRange(db, { ...range, includeOverview: false })).toMatchObject({
+      appliedRawEvents: 3,
+      projectionWatermark: 3,
+      completed: true,
+    });
+    projectRealtimeRange(db, { startRowId: 4, endRowId: 3, includeOverview: false });
+    projectRealtimeRange(db, { startRowId: 4, endRowId: 5, includeOverview: false });
+    expect(overview).not.toHaveBeenCalled();
+    expect(projectRealtimeRange(db, range)).toMatchObject({
+      contacts: 1,
+      rawEvents: 3,
+      appliedRawEvents: 3,
+    });
+    expect(overview).toHaveBeenCalledOnce();
+    expect(projectRealtimeRange(db, { startRowId: 4, endRowId: 3 })).toMatchObject({
+      contacts: 1,
+      rawEvents: 3,
+      appliedRawEvents: 0,
+    });
+    db.close();
+  });
+
+  it("keeps names, summaries and search results stable across realtime projection and deferred catchup", () => {
+    const db = createDb();
+    const insertResult = db.insertRawEvents(threadEvents());
+    const range = {
       startRowId: insertResult.firstInsertedRowId!,
       endRowId: insertResult.lastInsertedRowId!,
-      batchSize: 10,
-    });
-
-    const hotConversation = db.orm().get<{
-      last_message_preview: string | null;
-      unread_count: number;
-      participant_names: string | null;
-    }>(sql`
-      SELECT last_message_preview, unread_count, participant_names
-      FROM conversations
-      WHERE source_conversation_key = 'thread-hot-path'
-    `);
-    expect(hotConversation).toEqual({
+    };
+    function readThread() {
+      drainSearchIndex(db);
+      return db.orm().get(sql`
+        SELECT c.name, c.last_message_preview, c.unread_count, c.participant_names,
+               m.content, m.sender_name, m.sender_contact_id, m.conversation_name,
+               (SELECT COUNT(*) FROM messages_fts) AS indexed_messages
+        FROM conversations c JOIN messages m ON m.conversation_id = c.id
+        WHERE c.source_conversation_key = 'thread-hot-path'
+          AND m.platform_message_id = 'message-hot-path'
+      `);
+    }
+    projectRealtimeRange(db, range);
+    const realtime = readThread();
+    expect(realtime).toEqual({
+      name: "Ava Chen",
       last_message_preview: "hot path preview",
       unread_count: 1,
       participant_names: "Ava Chen",
-    });
-
-    const hotMessage = db.orm().get<{
-      content: string | null;
-      sender_name: string | null;
-      sender_contact_id: string | null;
-    }>(sql`
-      SELECT content, sender_name, sender_contact_id
-      FROM messages
-      WHERE platform_message_id = 'message-hot-path'
-    `);
-    expect(hotMessage).toEqual({
       content: "hot path preview",
       sender_name: "Ava Chen",
       sender_contact_id: expect.any(String),
-    });
-    drainSearchIndex(db);
-
-    const hotFtsRows = db
-      .orm()
-      .all<{ count: number }>(sql`SELECT COUNT(*) as count FROM messages_fts`);
-    expect(hotFtsRows).toEqual([{ count: 1 }]);
-
-    projectDeferredRange(db, {
-      startRowId: insertResult.firstInsertedRowId!,
-      endRowId: insertResult.lastInsertedRowId!,
-    });
-    drainSearchIndex(db);
-
-    const coldConversation = db.orm().get<{
-      name: string | null;
-      participant_names: string | null;
-    }>(sql`
-      SELECT name, participant_names
-      FROM conversations
-      WHERE source_conversation_key = 'thread-hot-path'
-    `);
-    expect(coldConversation).toEqual({
-      name: "Ava Chen",
-      participant_names: "Ava Chen",
-    });
-
-    const coldMessage = db.orm().get<{
-      sender_name: string | null;
-      conversation_name: string | null;
-    }>(sql`
-      SELECT sender_name, conversation_name
-      FROM messages
-      WHERE platform_message_id = 'message-hot-path'
-    `);
-    expect(coldMessage).toEqual({
-      sender_name: "Ava Chen",
       conversation_name: "Ava Chen",
+      indexed_messages: 1,
     });
-
-    const coldFtsRows = db
-      .orm()
-      .all<{ count: number }>(sql`SELECT COUNT(*) as count FROM messages_fts`);
-    expect(coldFtsRows).toEqual([{ count: 1 }]);
-
+    projectDeferredRange(db, range);
+    expect(readThread()).toEqual(realtime);
     db.close();
   });
 
