@@ -877,7 +877,7 @@ export async function runDaemon(): Promise<void> {
   ) {
     noteBulkWritesStarting();
     const sleepDetector = new SleepInterruptionDetector();
-    const sleepWatch = setInterval(() => sleepDetector.check(), 1_000);
+    const stopSleepWatch = sleepDetector.watch();
     const ingestStartedAt = now();
     const runClaim = { ownerId: currentRun.owner_id, attempt: currentRun.attempt };
     const assertRunStillOwned = () => {
@@ -1335,7 +1335,7 @@ export async function runDaemon(): Promise<void> {
         error: errorMessage,
       });
     } finally {
-      clearInterval(sleepWatch);
+      stopSleepWatch();
     }
   }
 
