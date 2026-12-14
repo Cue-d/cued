@@ -37,6 +37,7 @@ describe("signal realtime", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it("parses JSON-RPC receive notifications", () => {
@@ -92,6 +93,15 @@ describe("signal realtime", () => {
 
   it("reconnects after the JSON-RPC process exits", () => {
     vi.useFakeTimers();
+    for (const key of [
+      "SIGNAL_CLI_OPTS",
+      "JAVA_OPTS",
+      "JAVA_TOOL_OPTIONS",
+      "JDK_JAVA_OPTIONS",
+      "_JAVA_OPTIONS",
+    ]) {
+      vi.stubEnv(key, undefined);
+    }
     const firstChild = new MockChild();
     const secondChild = new MockChild();
     spawnMock.mockReturnValueOnce(firstChild).mockReturnValueOnce(secondChild);
@@ -106,13 +116,18 @@ describe("signal realtime", () => {
     });
 
     session.start();
+    expect(spawnMock.mock.lastCall?.[2].env.SIGNAL_CLI_OPTS).toContain("-XX:+UseSerialGC");
+    expect(process.env.SIGNAL_CLI_OPTS).toBeUndefined();
     firstChild.emit("spawn");
     expect(session.getStatus().state).toBe("connected");
 
     firstChild.emit("exit", 1, null);
     expect(session.getStatus().state).toBe("reconnecting");
 
+    // A global collector flag must not compete with our process-local defaults.
+    vi.stubEnv("JAVA_TOOL_OPTIONS", "-XX:+UseG1GC");
     vi.advanceTimersByTime(1_000);
+    expect(spawnMock.mock.lastCall?.[2].env.SIGNAL_CLI_OPTS).toBeUndefined();
     secondChild.emit("spawn");
 
     expect(spawnMock).toHaveBeenCalledTimes(2);
