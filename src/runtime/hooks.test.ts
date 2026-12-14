@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -45,6 +54,43 @@ describe("hooks service", () => {
     expect(contents).toContain("sync.completed");
     expect(contents).toContain("sync.failed");
     expect(contents).not.toContain("message.sent");
+  });
+
+  it("reads hook edits on each message and only serializes for an enabled listener", async () => {
+    const dir = join(setTempHome(), ".cued");
+    const path = join(dir, "hooks.toml");
+    const { emitHookEvent } = await loadHooksService();
+    const event = "message.received";
+    const payload = { toJSON: vi.fn(() => ({ id: "123" })) };
+    const emit = () => emitHookEvent(event, payload);
+
+    expect(await emit()).toEqual([]);
+    expect(existsSync(dir)).toBe(false);
+    mkdirSync(dir);
+    const active = `[[hooks]]
+event = "message.received"
+enabled = true
+command = "/bin/cat"
+`;
+    chmodSync(dir, 0o755);
+    writeFileSync(path, "[[hooks]]");
+    await expect(emit()).rejects.toThrow("Unsupported hook event");
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    writeFileSync(path, active.replace("true", "false"));
+    expect(await emit()).toEqual([]);
+    writeFileSync(path, active.replace(event, "sync.completed"));
+    expect(await emit()).toEqual([]);
+    expect(payload.toJSON).not.toHaveBeenCalled();
+
+    writeFileSync(path, active);
+    chmodSync(dir, 0o755);
+    expect(await emit()).toMatchObject([
+      { ok: true, stdout: JSON.stringify({ event, payload: { id: "123" } }, null, 2) },
+    ]);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    writeFileSync(path, active.replace("true", "false"));
+    expect(await emit()).toEqual([]);
+    expect(payload.toJSON).toHaveBeenCalledTimes(1);
   });
 
   it("runs active hooks from legacy configs without invoking retired send hooks", async () => {
