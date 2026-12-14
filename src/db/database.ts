@@ -106,6 +106,14 @@ export interface DaemonStatusRow {
   details_json: string | null;
 }
 
+interface SourceAccountWrite {
+  platform: Platform;
+  accountKey: string;
+  displayName?: string | null;
+  status?: string;
+  metadata?: unknown;
+}
+
 export interface QueuedSyncRun {
   id: string;
   platform: Platform | null;
@@ -925,31 +933,30 @@ export class CuedDatabase {
     version?: string | null;
     details?: unknown;
   }): void {
-    this.statusReadCache.preserveAcrossUncountedWrite(() => {
-      this.db
-        .insert(daemonState)
-        .values({
-          singletonKey: "daemon",
+    const result = this.db
+      .insert(daemonState)
+      .values({
+        singletonKey: "daemon",
+        pid: input.pid,
+        startedAt: input.startedAt,
+        updatedAt: input.updatedAt,
+        status: input.status,
+        version: input.version ?? null,
+        detailsJson: safeStringifyJson(input.details),
+      })
+      .onConflictDoUpdate({
+        target: daemonState.singletonKey,
+        set: {
           pid: input.pid,
           startedAt: input.startedAt,
           updatedAt: input.updatedAt,
           status: input.status,
           version: input.version ?? null,
           detailsJson: safeStringifyJson(input.details),
-        })
-        .onConflictDoUpdate({
-          target: daemonState.singletonKey,
-          set: {
-            pid: input.pid,
-            startedAt: input.startedAt,
-            updatedAt: input.updatedAt,
-            status: input.status,
-            version: input.version ?? null,
-            detailsJson: safeStringifyJson(input.details),
-          },
-        })
-        .run();
-    });
+        },
+      })
+      .run();
+    this.statusReadCache.recordUncountedWrite(result);
   }
 
   listCheckpointSummary(): Array<{
@@ -1155,7 +1162,7 @@ export class CuedDatabase {
     const scopeFirstDiscoveredAt = existingScope?.firstDiscoveredAt ?? input.proof.observedAt;
 
     if (input.proof.scope.parent) {
-      this.db
+      const parentScopeWrite = this.db
         .insert(syncScopes)
         .values({
           id: parentScopeId!,
@@ -1184,9 +1191,10 @@ export class CuedDatabase {
           },
         })
         .run();
+      this.statusReadCache.recordUncountedWrite(parentScopeWrite);
     }
 
-    this.db
+    const scopeWrite = this.db
       .insert(syncScopes)
       .values({
         id: scopeId,
@@ -1219,6 +1227,7 @@ export class CuedDatabase {
         },
       })
       .run();
+    this.statusReadCache.recordUncountedWrite(scopeWrite);
 
     const proofId = buildSyncProofId(
       input.platform,
@@ -1246,7 +1255,7 @@ export class CuedDatabase {
     const statsJson = safeStringifyJson(input.proof.stats);
     const errorJson = safeStringifyJson(input.proof.error);
 
-    this.db
+    const proofWrite = this.db
       .insert(syncProofs)
       .values({
         id: proofId,
@@ -1289,6 +1298,7 @@ export class CuedDatabase {
         },
       })
       .run();
+    this.statusReadCache.recordUncountedWrite(proofWrite);
   }
 
   getOverview(): {
@@ -2653,7 +2663,7 @@ export class CuedDatabase {
       (input.delayMs != null && Number.isFinite(input.delayMs)
         ? queuedAt + Math.max(0, Math.trunc(input.delayMs))
         : queuedAt);
-    this.db
+    const result = this.db
       .insert(syncRuns)
       .values({
         id,
@@ -2674,6 +2684,7 @@ export class CuedDatabase {
         detailsJson: safeStringifyJson(input.details),
       })
       .run();
+    this.statusReadCache.recordUncountedWrite(result);
     return id;
   }
 
@@ -2724,7 +2735,8 @@ export class CuedDatabase {
           };
         });
 
-        tx.insert(syncRuns).values(rows).run();
+        const result = tx.insert(syncRuns).values(rows).run();
+        this.statusReadCache.recordUncountedWrite(result);
       }
     });
 
@@ -2979,7 +2991,8 @@ export class CuedDatabase {
       const leaseExpiresAt =
         options.leaseMs == null ? null : timestamp + Math.max(1, Math.trunc(options.leaseMs));
       const ownerId = options.ownerId ?? null;
-      tx.update(syncRuns)
+      const result = tx
+        .update(syncRuns)
         .set({
           status: nextStatus,
           startedAt,
@@ -2991,6 +3004,7 @@ export class CuedDatabase {
         })
         .where(eq(syncRuns.id, row.id))
         .run();
+      this.statusReadCache.recordUncountedWrite(result);
 
       return {
         ...row,
@@ -3078,6 +3092,7 @@ export class CuedDatabase {
       })
       .where(this.syncRunClaimPredicate(runId, input.claim))
       .run();
+    this.statusReadCache.recordUncountedWrite(result);
     return Number(result.changes) > 0;
   }
 
@@ -3115,6 +3130,7 @@ export class CuedDatabase {
       .set(values)
       .where(this.syncRunClaimPredicate(runId, claim))
       .run();
+    this.statusReadCache.recordUncountedWrite(result);
     return Number(result.changes) > 0;
   }
 
@@ -3277,49 +3293,11 @@ export class CuedDatabase {
     );
   }
 
-  upsertSourceAccount(input: {
-    platform: Platform;
-    accountKey: string;
-    displayName?: string | null;
-    status?: string;
-    metadata?: unknown;
-  }): void {
-    const timestamp = now();
-    const values = {
-      id: `${input.platform}:${input.accountKey}`,
-      platform: input.platform,
-      accountKey: input.accountKey,
-      displayName: input.displayName ?? null,
-      status: input.status ?? "active",
-      metadataJson: safeStringifyJson(input.metadata),
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    };
-
-    this.db
-      .insert(sourceAccounts)
-      .values(values)
-      .onConflictDoUpdate({
-        target: [sourceAccounts.platform, sourceAccounts.accountKey],
-        set: {
-          displayName: values.displayName,
-          status: values.status,
-          metadataJson: values.metadataJson,
-          updatedAt: values.updatedAt,
-        },
-      })
-      .run();
+  upsertSourceAccount(input: SourceAccountWrite): void {
+    this.upsertSourceAccounts([input]);
   }
 
-  upsertSourceAccounts(
-    inputs: Array<{
-      platform: Platform;
-      accountKey: string;
-      displayName?: string | null;
-      status?: string;
-      metadata?: unknown;
-    }>,
-  ): void {
+  upsertSourceAccounts(inputs: SourceAccountWrite[]): void {
     if (inputs.length === 0) {
       return;
     }
@@ -3327,7 +3305,11 @@ export class CuedDatabase {
     const timestamp = now();
     this.writeTransaction((tx) => {
       for (const chunk of chunkArray(inputs, WRITE_BATCH_SIZE)) {
-        tx.insert(sourceAccounts)
+        // Status only uses the number of source accounts. Check this small table
+        // under the write lock so metadata refreshes need no message recount.
+        const before = this.countRows(sourceAccounts);
+        const result = tx
+          .insert(sourceAccounts)
           .values(
             chunk.map((input) => ({
               id: `${input.platform}:${input.accountKey}`,
@@ -3350,6 +3332,9 @@ export class CuedDatabase {
             },
           })
           .run();
+        if (this.countRows(sourceAccounts) === before) {
+          this.statusReadCache.recordUncountedWrite(result);
+        }
       }
     });
   }
@@ -3379,7 +3364,7 @@ export class CuedDatabase {
       updatedAt: timestamp,
     };
 
-    this.db
+    const result = this.db
       .insert(syncCheckpoints)
       .values(values)
       .onConflictDoUpdate({
@@ -3398,6 +3383,7 @@ export class CuedDatabase {
         },
       })
       .run();
+    this.statusReadCache.recordUncountedWrite(result);
   }
 
   recordCheckpointError(platform: Platform, accountKey: string, errorSummary: string): void {

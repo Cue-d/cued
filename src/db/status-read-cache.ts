@@ -7,14 +7,16 @@ export class StatusReadCache {
   private revision: Revision | null = null;
   private values = new Map<string, unknown>();
   private version = 0;
+  private uncountedChanges = 0;
 
   constructor(private readonly sqlite: Database.Database) {}
 
   private currentRevision(): Revision {
     return {
       external: this.sqlite.pragma("data_version", { simple: true }) as number,
-      local: (this.sqlite.prepare("SELECT total_changes() AS changes").get() as { changes: number })
-        .changes,
+      local:
+        (this.sqlite.prepare("SELECT total_changes() AS changes").get() as { changes: number })
+          .changes - this.uncountedChanges,
     };
   }
 
@@ -56,19 +58,11 @@ export class StatusReadCache {
   }
 
   /**
-   * Runs a write that cannot alter status counts (daemon heartbeat, sync-run bookkeeping)
-   * without invalidating cached aggregates.
+   * Discount only the rows changed directly by a bookkeeping statement. SQLite's
+   * total_changes still includes any triggered writes, and data_version still detects
+   * other connections. Both changes counters include writes that later roll back.
    */
-  preserveAcrossUncountedWrite<T>(write: () => T): T {
-    if (this.sqlite.inTransaction) {
-      return write();
-    }
-    const before = this.currentRevision();
-    const result = write();
-    const after = this.currentRevision();
-    if (this.matches(this.revision, before) && before.external === after.external) {
-      this.revision = after;
-    }
-    return result;
+  recordUncountedWrite(result: { changes: number }): void {
+    this.uncountedChanges += result.changes;
   }
 }

@@ -79,23 +79,64 @@ describe("status read cache", () => {
   it("preserves heartbeat-only writes without hiding intervening data changes", () => {
     const { path, db, cache, count, reads } = fixture();
     const other = openSqliteDatabase(path);
-    const heartbeat = () => db.exec("INSERT INTO daemon_state VALUES(1)");
+    const heartbeat = () =>
+      cache.recordUncountedWrite(db.prepare("INSERT INTO daemon_state VALUES(1)").run());
     try {
       expect(count()).toBe(0);
-      cache.preserveAcrossUncountedWrite(heartbeat);
+      heartbeat();
       expect(count()).toBe(0);
       expect(reads()).toBe(1);
       db.exec("INSERT INTO items VALUES(1)");
-      cache.preserveAcrossUncountedWrite(heartbeat);
+      heartbeat();
       expect(count()).toBe(1);
-      cache.preserveAcrossUncountedWrite(() => {
-        other.exec("INSERT INTO items VALUES(2)");
-        heartbeat();
-      });
+      other.exec("INSERT INTO items VALUES(2)");
+      heartbeat();
       expect(count()).toBe(2);
-      expect(reads()).toBe(3);
+      db.exec(
+        "CREATE TEMP TRIGGER on_heartbeat AFTER INSERT ON daemon_state BEGIN INSERT INTO items VALUES (3); END",
+      );
+      heartbeat();
+      expect(count()).toBe(3);
+      expect(reads()).toBe(4);
     } finally {
       other.close();
+      db.close();
+    }
+  });
+
+  it("keeps aggregate counts across an empty sync but still detects new accounts", () => {
+    const directory = mkdtempSync(join(tmpdir(), "cued-status-sync-"));
+    directories.push(directory);
+    const db = new CuedDatabase(join(directory, "local.db"));
+    const account = { platform: "slack", accountKey: "T1" } as const;
+    try {
+      db.migrate();
+      db.upsertSourceAccount(account);
+      const version = db.statusContentVersion();
+      expect(db.getMenuBarOverview().sourceAccounts).toBe(1);
+      const id = db.queueSyncRun({ ...account, runType: "sync", trigger: "test" });
+      expect(db.claimNextQueuedRun()?.id).toBe(id);
+      db.updateRunProgress(id, { leaseMs: 1000 });
+      expect(db.statusContentVersion()).toBe(version);
+      db.upsertSyncProof({
+        ...account,
+        proof: {
+          scope: { kind: "conversation", key: "C1" },
+          proofKind: "messages",
+          status: "complete",
+          observedAt: 200,
+        },
+      });
+      db.upsertSourceAccounts([{ ...account, displayName: "Renamed" }]);
+      db.upsertCheckpoint({ ...account, syncMode: "incremental", lastSuccessAt: 200 });
+      db.finishRun(id);
+      expect(db.statusContentVersion()).toBe(version);
+      expect(db.getSourceAccountDisplayName("slack", "T1")).toBe("Renamed");
+
+      db.upsertSourceAccounts([account, { ...account, accountKey: "T2" }]);
+      db.queueSyncRuns([{ ...account, runType: "sync", trigger: "test" }]);
+      expect(db.getMenuBarOverview().sourceAccounts).toBe(2);
+    } finally {
       db.close();
     }
   });
