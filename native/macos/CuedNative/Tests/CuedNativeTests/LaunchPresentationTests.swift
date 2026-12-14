@@ -1,52 +1,30 @@
 import XCTest
 @testable import CuedNative
+import Interface
 
 final class LaunchPresentationTests: XCTestCase {
-  func testIncompleteOnboardingShowsFirstOnboardingPage() {
-    XCTAssertEqual(
-      launchPresentationForCuedOpen(
-        onboardingCompletedVersion: nil,
-        hasPermissionRelaunchSetupIntent: false,
-        savedOnboardingPage: 3,
-        permissionsPage: 1
-      ),
-      .onboarding(forceActivePermissionRefresh: false, initialPage: 3)
+  private func open(completedVersion: String?, afterPermissionRequest: Bool) -> LaunchPresentation {
+    launchPresentationForCuedOpen(
+      onboardingCompletedVersion: completedVersion,
+      hasPermissionRelaunchSetupIntent: afterPermissionRequest,
+      savedOnboardingPage: RootPage.useCases.rawValue,
+      permissionsPage: RootPage.permissions.rawValue
     )
   }
 
-  func testAnUpdateKeepsCompletedSetup() {
+  func testIncompleteSetupResumesUnlessPermissionsNeedRefresh() {
     XCTAssertEqual(
-      launchPresentationForCuedOpen(
-        onboardingCompletedVersion: "0.1.35",
-        hasPermissionRelaunchSetupIntent: false,
-        savedOnboardingPage: 2,
-        permissionsPage: 1
-      ),
-      .none
+      open(completedVersion: nil, afterPermissionRequest: false),
+      .onboarding(forceActivePermissionRefresh: false, initialPage: RootPage.useCases.rawValue)
+    )
+    XCTAssertEqual(
+      open(completedVersion: nil, afterPermissionRequest: true),
+      .onboarding(forceActivePermissionRefresh: true, initialPage: RootPage.permissions.rawValue)
     )
   }
 
-  func testPermissionsReopenInRegularNavigationAfterSetup() {
-    XCTAssertEqual(
-      launchPresentationForCuedOpen(
-        onboardingCompletedVersion: "0.1.36",
-        hasPermissionRelaunchSetupIntent: true,
-        savedOnboardingPage: 4,
-        permissionsPage: 1
-      ),
-      .permissions
-    )
-  }
-
-  func testPermissionRelaunchIntentForcesActivePermissionRefresh() {
-    XCTAssertEqual(
-      launchPresentationForCuedOpen(
-        onboardingCompletedVersion: nil,
-        hasPermissionRelaunchSetupIntent: true,
-        savedOnboardingPage: 4,
-        permissionsPage: 1
-      ),
-      .onboarding(forceActivePermissionRefresh: true, initialPage: 1)
-    )
+  func testCompletedSetupNeverReplaysOnboarding() {
+    XCTAssertEqual(open(completedVersion: "0.1.35", afterPermissionRequest: false), .none)
+    XCTAssertEqual(open(completedVersion: "0.1.35", afterPermissionRequest: true), .permissions)
   }
 }

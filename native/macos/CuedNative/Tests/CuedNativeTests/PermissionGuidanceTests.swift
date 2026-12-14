@@ -2,54 +2,21 @@ import XCTest
 @testable import Interface
 
 final class PermissionGuidanceTests: XCTestCase {
-  func testPermissionActionRequestsPromptWhileStatusIsUnknown() {
-    let permission = PermissionStatus(
-      key: "contacts",
-      status: "unknown",
-      summary: "Contacts access has not been checked yet.",
-      requestFlags: ["--contacts"]
-    )
-
-    XCTAssertEqual(
-      permissionAction(
-        for: permission,
-        descriptor: permissionDescriptor(for: permission.key)
-      ),
-      .requestPrompt
+  private func action(_ key: String, _ status: String) -> PermissionAction {
+    permissionAction(
+      for: PermissionStatus(key: key, status: status, summary: "", requestFlags: []),
+      descriptor: permissionDescriptor(for: key)
     )
   }
 
-  func testPermissionActionFallsBackToGuideAfterPromptNeedsAttention() {
-    let permission = PermissionStatus(
-      key: "messages_automation",
-      status: "needs_action",
-      summary: "Permission needs attention.",
-      requestFlags: []
-    )
-
-    XCTAssertEqual(
-      permissionAction(
-        for: permission,
-        descriptor: permissionDescriptor(for: permission.key)
-      ),
-      .guideInSettings
-    )
+  func testPromptablePermissionsUseSettingsAfterDenial() {
+    XCTAssertEqual(action("contacts", "unknown"), .requestPrompt)
+    XCTAssertEqual(action("contacts", "needs_action"), .guideInSettings)
+    XCTAssertEqual(action("messages_automation", "needs_action"), .guideInSettings)
   }
 
-  func testPermissionActionGuidesManualPermissions() {
-    let permission = PermissionStatus(
-      key: "full_disk_access",
-      status: "needs_action",
-      summary: "Full Disk Access is required.",
-      requestFlags: ["--full-disk-access"]
-    )
-
-    XCTAssertEqual(
-      permissionAction(
-        for: permission,
-        descriptor: permissionDescriptor(for: permission.key)
-      ),
-      .guideInSettings
-    )
+  func testFullDiskAccessAlwaysRequiresSettings() {
+    XCTAssertEqual(action("full_disk_access", "unknown"), .guideInSettings)
+    XCTAssertEqual(action("full_disk_access", "needs_action"), .guideInSettings)
   }
 }

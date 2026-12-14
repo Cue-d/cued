@@ -3,25 +3,16 @@ import XCTest
 @testable import Interface
 
 final class RootViewTests: XCTestCase {
-  func testPermissionKeyMappingMatchesExpectedFlags() {
-    XCTAssertEqual(permissionKeys(for: ["--contacts"]), ["contacts"])
-    XCTAssertEqual(permissionKeys(for: ["--full-disk-access"]), ["full_disk_access"])
-    XCTAssertEqual(
-      permissionKeys(for: ["--all"]),
-      ["contacts", "full_disk_access"]
-    )
-  }
-
-  func testPermissionRequestFlagsExcludeSwiftContacts() {
-    XCTAssertEqual(permissionRequestFlagsExcludingSwiftContacts(for: ["contacts"]), [])
-    XCTAssertEqual(
-      permissionRequestFlagsExcludingSwiftContacts(for: ["contacts", "full_disk_access"]),
-      ["--full-disk-access"]
-    )
-    XCTAssertEqual(
-      permissionRequestFlagsExcludingSwiftContacts(for: ["full_disk_access"]),
-      ["--full-disk-access"]
-    )
+  func testOnlyFullDiskAccessIsForwardedToTheCLI() {
+    let contacts = permissionKeys(for: ["--contacts"])
+    let disk = permissionKeys(for: ["--full-disk-access"])
+    let all = permissionKeys(for: ["--all"])
+    XCTAssertEqual(contacts, ["contacts"])
+    XCTAssertEqual(disk, ["full_disk_access"])
+    XCTAssertEqual(all, contacts.union(disk))
+    XCTAssertEqual(permissionRequestFlagsExcludingSwiftContacts(for: contacts), [])
+    XCTAssertEqual(permissionRequestFlagsExcludingSwiftContacts(for: disk), ["--full-disk-access"])
+    XCTAssertEqual(permissionRequestFlagsExcludingSwiftContacts(for: all), ["--full-disk-access"])
   }
 
   func testActivePermissionRefreshIsForcedForLiveVerifiableRequests() {
@@ -61,7 +52,7 @@ final class RootViewTests: XCTestCase {
   }
 
   func testFastFullDiskAccessStatusReportsMissingDatabaseAsUnknown() {
-    let missingPath = NSTemporaryDirectory().appending("missing-cued-chat.db")
+    let missingPath = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
 
     let status = RootWindowController.fastFullDiskAccessPermissionStatus(messagesDBPath: missingPath)
 
@@ -130,41 +121,17 @@ final class RootViewTests: XCTestCase {
     XCTAssertFalse(permissionGuideUsesDragSource(for: "messages_automation"))
   }
 
-  func testPermissionGuideStaysVisibleAcrossRefreshUntilPermissionIsGranted() {
-    XCTAssertFalse(
-      shouldDismissPermissionGuide(
-        activePermissionKey: "full_disk_access",
-        permissions: [
-          PermissionStatus(
-            key: "full_disk_access",
-            status: "unknown",
-            summary: "Waiting",
-            requestFlags: ["--full-disk-access"]
-          )
-        ]
-      )
-    )
+  func testPermissionGuideWaitsForTheRequestedPermission() {
+    let contacts = PermissionStatus(key: "contacts", status: "granted", summary: "", requestFlags: [])
+    func dismissed(_ diskStatus: String) -> Bool {
+      let disk = PermissionStatus(key: "full_disk_access", status: diskStatus, summary: "", requestFlags: [])
+      return shouldDismissPermissionGuide(activePermissionKey: disk.key, permissions: [contacts, disk])
+    }
 
-    XCTAssertTrue(
-      shouldDismissPermissionGuide(
-        activePermissionKey: "full_disk_access",
-        permissions: [
-          PermissionStatus(
-            key: "full_disk_access",
-            status: "granted",
-            summary: "Granted",
-            requestFlags: ["--full-disk-access"]
-          )
-        ]
-      )
-    )
-
-    XCTAssertTrue(
-      shouldDismissPermissionGuide(
-        activePermissionKey: "full_disk_access",
-        permissions: []
-      )
-    )
+    XCTAssertFalse(dismissed("unknown"))
+    XCTAssertFalse(dismissed("needs_action"))
+    XCTAssertTrue(dismissed("granted"))
+    XCTAssertTrue(shouldDismissPermissionGuide(activePermissionKey: "full_disk_access", permissions: [contacts]))
   }
 
   func testPermissionGuideFrameComparisonDetectsResizeWithoutMovement() {
@@ -184,54 +151,31 @@ final class RootViewTests: XCTestCase {
   }
 
   @MainActor
-  func testPermissionStatusCanBeUpdatedOptimistically() {
+  func testDiagnosticsOptOutDoesNotBlockSetupOrHideMissingDiskAccess() {
     let viewModel = RootViewModel()
-
+    viewModel.currentPage = RootPage.permissions.rawValue
     viewModel.setPermissionStatus(
-      key: "diagnostics",
-      status: "disabled",
-      summary: "Redacted diagnostic reporting is disabled",
-      requestFlags: ["--telemetry-disable"]
+      key: "diagnostics", status: "disabled", summary: "Disabled", requestFlags: ["--telemetry-disable"]
     )
-
     let diagnostics = viewModel.permissionStatuses.first { $0.key == "diagnostics" }
     XCTAssertEqual(diagnostics?.status, "disabled")
-    XCTAssertEqual(diagnostics?.summary, "Redacted diagnostic reporting is disabled")
     XCTAssertEqual(diagnostics?.requestFlags, ["--telemetry-disable"])
-  }
 
-  @MainActor
-  func testDisabledDiagnosticsDoNotBlockPermissionsFlow() {
-    let viewModel = RootViewModel()
     viewModel.apply(
       permissions: [
-        PermissionStatus(
-          key: "contacts",
-          status: "granted",
-          summary: "Contacts access is authorized",
-          requestFlags: ["--contacts"]
-        ),
-        PermissionStatus(
-          key: "full_disk_access",
-          status: "granted",
-          summary: "Full Disk Access is available",
-          requestFlags: ["--full-disk-access"]
-        ),
-        PermissionStatus(
-          key: "diagnostics",
-          status: "disabled",
-          summary: "Redacted diagnostic reporting is disabled",
-          requestFlags: ["--telemetry-enable"]
-        ),
+        PermissionStatus(key: "contacts", status: "granted", summary: "", requestFlags: ["--contacts"]),
+        PermissionStatus(key: "diagnostics", status: "disabled", summary: "", requestFlags: ["--telemetry-enable"]),
       ],
       globalSkill: defaultSkillStatus(),
       relationshipSummary: RelationshipSummary(),
       allIntegrations: [],
       integrations: []
     )
-    viewModel.currentPage = RootPage.permissions.rawValue
-
-    XCTAssertTrue(viewModel.allPermissionsGranted)
+    XCTAssertEqual(viewModel.buttonTitle, "Skip for now")
+    viewModel.setPermissionStatus(
+      key: "full_disk_access", status: "granted", summary: "", requestFlags: ["--full-disk-access"]
+    )
+    XCTAssertEqual(viewModel.permissionStatuses.first { $0.key == "diagnostics" }?.status, "disabled")
     XCTAssertEqual(viewModel.buttonTitle, "Continue")
   }
 }
