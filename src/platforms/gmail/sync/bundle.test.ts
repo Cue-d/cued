@@ -173,6 +173,28 @@ describe("Gmail sync bundle", () => {
     );
   });
 
+  it("keeps first event order and the latest display name across threads", () => {
+    const second = gmailMessage({ id: "2", threadId: "b", from: "Ali <ALICE@example.com>" });
+    const events = buildGmailRawEvents({
+      accountKey: "me@example.com",
+      emailAddress: "me@example.com",
+      observedAt: 1,
+      messages: [
+        gmailMessage({ id: "1", threadId: "a", from: "Alice <alice@example.com>" }),
+        second,
+        second,
+      ],
+    });
+    expect(events).toMatchObject([
+      { entityKind: "contact", payload: { fields: { display_name: "Ali" } } },
+      { externalEntityId: "me@example.com" },
+      { externalEventId: "1" },
+      { externalEventId: "2" },
+      { conversationExternalId: "a" },
+      { conversationExternalId: "b" },
+    ]);
+  });
+
   it("merges participants across messages in the same Gmail thread", () => {
     const rawEvents = buildGmailRawEvents({
       accountKey: "me@example.com",

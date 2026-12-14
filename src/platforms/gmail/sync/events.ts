@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import type {
+  ContactFields,
   ContactObservationPayload,
   ConversationObservationPayload,
   MessagePayload,
+  ProviderRawEventInput,
 } from "../../../core/types/provider.js";
-import type { SyncBundle } from "../../core/sync.js";
 import type { GmailMessage, GmailMessagePayload } from "../api/client.js";
 
 function gmailStableId(seed: string): string {
@@ -136,14 +137,14 @@ export function buildGmailRawEvents(input: {
   emailAddress: string;
   messages: GmailMessage[];
   observedAt: number;
-}): SyncBundle["rawEvents"] {
-  const rawEvents: SyncBundle["rawEvents"] = [];
+}): ProviderRawEventInput[] {
+  const rawEvents = new Map<string, ProviderRawEventInput>();
+  const contactFields = new Map<string, ContactFields>();
   const selfEmail = input.emailAddress.toLowerCase();
   const conversations = new Map<
     string,
     {
       conversationKey: string;
-      conversationId: string;
       subject: string | null;
       participants: Map<string, { name: string | null; email: string }>;
     }
@@ -158,8 +159,17 @@ export function buildGmailRawEvents(input: {
     const participants = collectParticipants({ from, recipients, selfEmail });
 
     for (const participant of participants.values()) {
+      // Keep first-seen event order and the last display name, just like deduping by ID.
+      const displayName = participant.name ?? participant.email;
+      const existing = contactFields.get(participant.email);
+      if (existing) {
+        existing.display_name = displayName;
+        continue;
+      }
+      const fields = { display_name: displayName };
+      contactFields.set(participant.email, fields);
       const id = gmailStableId(`gmail:contact:${input.accountKey}:${participant.email}`);
-      rawEvents.push({
+      rawEvents.set(id, {
         id,
         platform: "gmail",
         accountKey: input.accountKey,
@@ -170,9 +180,7 @@ export function buildGmailRawEvents(input: {
         dedupeKey: id,
         payload: {
           sourceEntityKey: sourceKey(participant.email),
-          fields: {
-            display_name: participant.name ?? participant.email,
-          },
+          fields,
           handles: [{ type: "email", value: participant.email, deterministic: true }],
         } satisfies ContactObservationPayload,
         sourceVersion: "gmail-v1",
@@ -180,9 +188,6 @@ export function buildGmailRawEvents(input: {
     }
 
     const conversationKey = `gmail:${input.emailAddress}:thread:${message.threadId}`;
-    const conversationId = gmailStableId(
-      `gmail:conversation:${input.accountKey}:${message.threadId}`,
-    );
     const subject = header(message, "subject");
     const existingConversation = conversations.get(message.threadId);
     if (existingConversation) {
@@ -193,7 +198,6 @@ export function buildGmailRawEvents(input: {
     } else {
       conversations.set(message.threadId, {
         conversationKey,
-        conversationId,
         subject,
         participants,
       });
@@ -204,7 +208,7 @@ export function buildGmailRawEvents(input: {
     const attachments = collectAttachmentParts(message.payload, message.id);
     const sentAt = messageSentAt(message);
     const rawMessageId = gmailStableId(`gmail:message:${input.accountKey}:${message.id}`);
-    rawEvents.push({
+    rawEvents.set(rawMessageId, {
       id: rawMessageId,
       platform: "gmail",
       accountKey: input.accountKey,
@@ -237,15 +241,16 @@ export function buildGmailRawEvents(input: {
   }
 
   for (const [threadId, conversation] of conversations) {
-    rawEvents.push({
-      id: conversation.conversationId,
+    const id = gmailStableId(`gmail:conversation:${input.accountKey}:${threadId}`);
+    rawEvents.set(id, {
+      id,
       platform: "gmail",
       accountKey: input.accountKey,
       entityKind: "conversation",
       eventKind: "observed",
       conversationExternalId: threadId,
       observedAt: input.observedAt,
-      dedupeKey: conversation.conversationId,
+      dedupeKey: id,
       payload: {
         sourceConversationKey: conversation.conversationKey,
         conversationType: conversation.participants.size > 2 ? "group" : "dm",
@@ -261,5 +266,5 @@ export function buildGmailRawEvents(input: {
     });
   }
 
-  return rawEvents;
+  return [...rawEvents.values()];
 }

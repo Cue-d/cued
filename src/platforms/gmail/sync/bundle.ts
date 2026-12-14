@@ -1,4 +1,3 @@
-import type { ProviderRawEventInput } from "../../../core/types/provider.js";
 import { mapWithConcurrency } from "../../../core/utils/async.js";
 import type { SyncBundle } from "../../core/sync.js";
 import {
@@ -68,10 +67,6 @@ function extractAddedMessageRefs(history: Awaited<ReturnType<GmailClient["listHi
     }
   }
   return [...refs.values()];
-}
-
-function dedupeRawEvents(rawEvents: ProviderRawEventInput[]): ProviderRawEventInput[] {
-  return [...new Map(rawEvents.map((event) => [event.id, event])).values()];
 }
 
 async function fetchExistingMessages(
@@ -146,9 +141,7 @@ export async function buildGmailSyncBundle(
     if (!hasMore) break;
   }
 
-  const rawEvents = dedupeRawEvents(
-    buildGmailRawEvents({ accountKey, emailAddress, messages, observedAt }),
-  );
+  const rawEvents = buildGmailRawEvents({ accountKey, emailAddress, messages, observedAt });
   const fetchedMessageCount = (cursor.fetchedMessageCount ?? 0) + messages.length;
   const bounds = collectMessageDateBounds(messages, {
     oldestMessageInternalDate: cursor.oldestMessageInternalDate ?? null,
