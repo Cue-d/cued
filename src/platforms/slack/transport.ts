@@ -5,6 +5,12 @@ export interface SlackConversationsResult {
   nextCursor?: string;
 }
 
+export interface SlackMessagePageOptions {
+  cursor?: string;
+  oldest?: string;
+  limit?: number;
+}
+
 export interface SlackMessagesResult {
   messages: SlackMessage[];
   hasMore: boolean;
@@ -29,21 +35,10 @@ export interface SlackTransport {
     cursor?: string,
     limit?: number,
   ): Promise<{ members: string[]; nextCursor?: string }>;
-  getHistory(
-    channel: string,
-    options?: {
-      cursor?: string;
-      oldest?: string;
-      limit?: number;
-    },
-  ): Promise<SlackMessagesResult>;
+  getHistory(channel: string, options?: SlackMessagePageOptions): Promise<SlackMessagesResult>;
   getReplies(
     channel: string,
     threadTs: string,
-    options?: {
-      cursor?: string;
-      oldest?: string;
-      limit?: number;
-    },
+    options?: SlackMessagePageOptions,
   ): Promise<SlackMessagesResult>;
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { SlackTransport } from "../transport.js";
 import { buildSlackSyncBundle } from "./bundle.js";
 
 describe("slack worker lib", () => {
@@ -185,13 +186,11 @@ describe("slack worker lib", () => {
     });
   });
 
-  it("keeps incremental Slack syncs bounded to the last sync window", async () => {
-    const historyOldestValues: string[] = [];
-    const listedTypes: string[] = [];
+  it("bounds incremental scans to one page per family and the last sync window", async () => {
     const lastSyncAt = 1710000000000;
     const expectedOldest = ((lastSyncAt - 5 * 60 * 1000) / 1000).toFixed(6);
-
-    await buildSlackSyncBundle({
+    const history: Array<[string, string | undefined]> = [];
+    const bundle = await buildSlackSyncBundle({
       accountKey: "default",
       lastSyncAt,
       sourceCursor: {
@@ -201,116 +200,44 @@ describe("slack worker lib", () => {
       },
       client: {
         async testAuth() {
-          return { ok: true, team_id: "T123", user_id: "U_SELF", team: "Acme", user: "Ava" };
+          return { ok: true, team_id: "T123", user_id: "U_SELF" };
         },
         async listUsers() {
-          return { users: [], nextCursor: undefined };
+          return { users: [] };
         },
-        async listConversations(types) {
-          listedTypes.push(types);
-          if (types === "im,mpim") {
-            return {
-              conversations: [
-                {
-                  id: "D123",
-                  is_im: true,
-                },
-              ],
-              nextCursor: "ignored-im-next-cursor",
-            };
-          }
-
-          return {
-            conversations: [
-              {
-                id: "C123",
-                is_channel: true,
-              },
-            ],
-            nextCursor: "ignored-channel-next-cursor",
-          };
+        async listConversations(types, cursor) {
+          expect(cursor).toBeUndefined();
+          expect(["im,mpim", "public_channel,private_channel"]).toContain(types);
+          const conversation =
+            types === "im,mpim"
+              ? { id: "D123", is_im: true }
+              : {
+                  id: "C123",
+                  is_channel: true,
+                  latest: { type: "message", text: "Recent", ts: "1710000300.000000" },
+                };
+          return { conversations: [conversation], nextCursor: "ignored" };
         },
         async getConversationMembers() {
-          return { members: [], nextCursor: undefined };
+          return { members: [] };
         },
-        async getHistory(_conversationId, options) {
-          historyOldestValues.push(String(options?.oldest ?? ""));
-          return { messages: [], hasMore: false, nextCursor: undefined };
+        async getHistory(id, options) {
+          history.push([id, options?.oldest]);
+          return { messages: [], hasMore: false };
         },
         async getReplies() {
-          return { messages: [], hasMore: false, nextCursor: undefined };
+          return { messages: [], hasMore: false };
         },
       },
     });
 
-    expect(listedTypes).toEqual(["im,mpim", "public_channel,private_channel"]);
-    expect(historyOldestValues).toEqual([expectedOldest, expectedOldest]);
-  });
-
-  it("does not keep paginating incremental scans when slack returns a next cursor", async () => {
-    const bundle = await buildSlackSyncBundle({
-      accountKey: "default",
-      lastSyncAt: 1710000000000,
-      sourceCursor: {
-        teamId: "T123",
-        selfUserId: "U_SELF",
-        hydratedConversationIds: ["D123", "C123"],
-      },
-      client: {
-        async testAuth() {
-          return { ok: true, team_id: "T123", user_id: "U_SELF", team: "Acme", user: "Ava" };
-        },
-        async listUsers() {
-          return { users: [], nextCursor: undefined };
-        },
-        async listConversations(types) {
-          if (types === "im,mpim") {
-            return {
-              conversations: [
-                {
-                  id: "D123",
-                  is_im: true,
-                  latest: {
-                    type: "message",
-                    text: "Recent DM update",
-                    ts: "1710000301.000000",
-                  },
-                },
-              ],
-              nextCursor: "page-2-im",
-            };
-          }
-
-          return {
-            conversations: [
-              {
-                id: "C123",
-                is_channel: true,
-                latest: {
-                  type: "message",
-                  text: "Recent channel update",
-                  ts: "1710000300.000000",
-                },
-              },
-            ],
-            nextCursor: "page-2-channel",
-          };
-        },
-        async getConversationMembers() {
-          return { members: [], nextCursor: undefined };
-        },
-        async getHistory() {
-          return { messages: [], hasMore: false, nextCursor: undefined };
-        },
-        async getReplies() {
-          return { messages: [], hasMore: false, nextCursor: undefined };
-        },
-      },
-    });
-
+    expect(history).toEqual([
+      ["D123", expectedOldest],
+      ["C123", expectedOldest],
+    ]);
     expect(bundle.syncMode).toBe("incremental");
     expect(bundle.hasMore).toBe(false);
-    expect((bundle.sourceCursor as Record<string, unknown>).scan).toBeUndefined();
+    expect(bundle.sourceCursor).not.toHaveProperty("scan");
   });
 
   it("continues full scans from direct conversations into channels", async () => {
@@ -413,14 +340,14 @@ describe("slack worker lib", () => {
     expect(listedTypes).toEqual(["public_channel,private_channel"]);
   });
 
-  it("records inaccessible Slack history as a blocked proof instead of failing the sync", async () => {
+  it("blocks inaccessible history but propagates retryable access failures", async () => {
     const error = Object.assign(new Error("not_in_channel"), {
       errorKind: "slack_api",
       retryable: false,
       slackCode: "not_in_channel",
     });
 
-    const bundle = await buildSlackSyncBundle({
+    const options = {
       accountKey: "default",
       sourceCursor: {
         teamId: "T123",
@@ -456,9 +383,10 @@ describe("slack worker lib", () => {
         async getReplies() {
           return { messages: [], hasMore: false, nextCursor: undefined };
         },
-      },
-    });
+      } satisfies SlackTransport,
+    };
 
+    const bundle = await buildSlackSyncBundle(options);
     expect(bundle.hasMore).toBe(false);
     expect(bundle.proofs).toEqual([
       expect.objectContaining({
@@ -473,6 +401,9 @@ describe("slack worker lib", () => {
       }),
     ]);
     expect(bundle.rawEvents.some((event) => event.entityKind === "conversation")).toBe(true);
+
+    error.retryable = true;
+    await expect(buildSlackSyncBundle(options)).rejects.toBe(error);
   });
 
   it("records reply access errors before any completed thread as a blocked replies proof", async () => {
@@ -706,6 +637,27 @@ describe("slack worker lib", () => {
       };
     };
 
+    const client: SlackTransport = {
+      async testAuth() {
+        return { ok: true, team_id: "T123", user_id: "U_SELF", team: "Acme", user: "Ava" };
+      },
+      async listUsers() {
+        return { users: [], nextCursor: undefined };
+      },
+      async listConversations() {
+        return {
+          conversations: [{ id: "C123", is_channel: true }],
+          nextCursor: undefined,
+        };
+      },
+      async getConversationMembers() {
+        return { members: [], nextCursor: undefined };
+      },
+      getHistory,
+      async getReplies() {
+        return { messages: [], hasMore: false, nextCursor: undefined };
+      },
+    };
     const first = await buildSlackSyncBundle({
       accountKey: "default",
       apiPageBudget: 1,
@@ -721,27 +673,7 @@ describe("slack worker lib", () => {
           conversationCursor: null,
         },
       },
-      client: {
-        async testAuth() {
-          return { ok: true, team_id: "T123", user_id: "U_SELF", team: "Acme", user: "Ava" };
-        },
-        async listUsers() {
-          return { users: [], nextCursor: undefined };
-        },
-        async listConversations() {
-          return {
-            conversations: [{ id: "C123", is_channel: true }],
-            nextCursor: undefined,
-          };
-        },
-        async getConversationMembers() {
-          return { members: [], nextCursor: undefined };
-        },
-        getHistory,
-        async getReplies() {
-          return { messages: [], hasMore: false, nextCursor: undefined };
-        },
-      },
+      client,
     });
 
     expect(first.hasMore).toBe(true);
@@ -781,27 +713,7 @@ describe("slack worker lib", () => {
       apiPageBudget: 1,
       sourceCursor: first.sourceCursor,
       syncProofs: first.proofs,
-      client: {
-        async testAuth() {
-          return { ok: true, team_id: "T123", user_id: "U_SELF", team: "Acme", user: "Ava" };
-        },
-        async listUsers() {
-          return { users: [], nextCursor: undefined };
-        },
-        async listConversations() {
-          return {
-            conversations: [{ id: "C123", is_channel: true }],
-            nextCursor: undefined,
-          };
-        },
-        async getConversationMembers() {
-          return { members: [], nextCursor: undefined };
-        },
-        getHistory,
-        async getReplies() {
-          return { messages: [], hasMore: false, nextCursor: undefined };
-        },
-      },
+      client,
     });
 
     expect(second.hasMore).toBe(false);
@@ -852,6 +764,39 @@ describe("slack worker lib", () => {
       };
     };
 
+    const client: SlackTransport = {
+      async testAuth() {
+        return { ok: true, team_id: "T123", user_id: "U_SELF", team: "Acme", user: "Ava" };
+      },
+      async listUsers() {
+        return { users: [], nextCursor: undefined };
+      },
+      async listConversations() {
+        return {
+          conversations: [{ id: "C123", is_channel: true }],
+          nextCursor: undefined,
+        };
+      },
+      async getConversationMembers() {
+        return { members: [], nextCursor: undefined };
+      },
+      async getHistory() {
+        return {
+          messages: [
+            {
+              type: "message",
+              user: "U_BEN",
+              text: "thread root",
+              ts: "1710000000.000100",
+              reply_count: 2,
+            },
+          ],
+          hasMore: false,
+          nextCursor: undefined,
+        };
+      },
+      getReplies,
+    };
     const first = await buildSlackSyncBundle({
       accountKey: "default",
       apiPageBudget: 2,
@@ -867,39 +812,7 @@ describe("slack worker lib", () => {
           conversationCursor: null,
         },
       },
-      client: {
-        async testAuth() {
-          return { ok: true, team_id: "T123", user_id: "U_SELF", team: "Acme", user: "Ava" };
-        },
-        async listUsers() {
-          return { users: [], nextCursor: undefined };
-        },
-        async listConversations() {
-          return {
-            conversations: [{ id: "C123", is_channel: true }],
-            nextCursor: undefined,
-          };
-        },
-        async getConversationMembers() {
-          return { members: [], nextCursor: undefined };
-        },
-        async getHistory() {
-          return {
-            messages: [
-              {
-                type: "message",
-                user: "U_BEN",
-                text: "thread root",
-                ts: "1710000000.000100",
-                reply_count: 2,
-              },
-            ],
-            hasMore: false,
-            nextCursor: undefined,
-          };
-        },
-        getReplies,
-      },
+      client,
     });
 
     expect(first.hasMore).toBe(true);
@@ -946,39 +859,7 @@ describe("slack worker lib", () => {
       apiPageBudget: 2,
       sourceCursor: first.sourceCursor,
       syncProofs: first.proofs,
-      client: {
-        async testAuth() {
-          return { ok: true, team_id: "T123", user_id: "U_SELF", team: "Acme", user: "Ava" };
-        },
-        async listUsers() {
-          return { users: [], nextCursor: undefined };
-        },
-        async listConversations() {
-          return {
-            conversations: [{ id: "C123", is_channel: true }],
-            nextCursor: undefined,
-          };
-        },
-        async getConversationMembers() {
-          return { members: [], nextCursor: undefined };
-        },
-        async getHistory() {
-          return {
-            messages: [
-              {
-                type: "message",
-                user: "U_BEN",
-                text: "thread root",
-                ts: "1710000000.000100",
-                reply_count: 2,
-              },
-            ],
-            hasMore: false,
-            nextCursor: undefined,
-          };
-        },
-        getReplies,
-      },
+      client,
     });
 
     expect(second.hasMore).toBe(false);
@@ -987,6 +868,7 @@ describe("slack worker lib", () => {
       expect.objectContaining({
         proofKind: "messages",
         status: "complete",
+        scope: expect.objectContaining({ kind: "conversation", key: "C123" }),
         stats: expect.objectContaining({
           threadRootCount: 1,
         }),
@@ -994,6 +876,7 @@ describe("slack worker lib", () => {
       expect.objectContaining({
         proofKind: "replies",
         status: "complete",
+        scope: expect.objectContaining({ kind: "conversation", key: "C123" }),
         coverage: expect.objectContaining({
           completedThreadCount: 1,
           pendingThreadCount: 0,
@@ -1001,26 +884,6 @@ describe("slack worker lib", () => {
       }),
       expect.objectContaining({ proofKind: "history", status: "complete" }),
     ]);
-    expect(second.proofs).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          proofKind: "messages",
-          status: "complete",
-          scope: expect.objectContaining({
-            kind: "conversation",
-            key: "C123",
-          }),
-        }),
-        expect.objectContaining({
-          proofKind: "replies",
-          status: "complete",
-          scope: expect.objectContaining({
-            kind: "conversation",
-            key: "C123",
-          }),
-        }),
-      ]),
-    );
   });
 
   it("finishes top-level history before entering thread backfill", async () => {
