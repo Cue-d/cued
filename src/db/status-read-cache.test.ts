@@ -142,6 +142,35 @@ describe("status read cache", () => {
     }
   });
 
+  it("reports failed and deferred syncs without recounting unchanged history", () => {
+    const directory = mkdtempSync(join(tmpdir(), "cued-status-failure-"));
+    directories.push(directory);
+    const db = new CuedDatabase(join(directory, "local.db"));
+    const account = { platform: "slack", accountKey: "T1" } as const;
+    try {
+      db.migrate();
+      db.upsertCheckpoint({ ...account, syncMode: "incremental", lastSuccessAt: 100 });
+      const version = db.statusContentVersion();
+      const id = db.queueSyncRun({ ...account, runType: "sync", trigger: "test" });
+      const claim = { ownerId: "test", attempt: 1 };
+      db.claimNextQueuedRun(["sync"], "ingesting", claim);
+      expect(db.deferRun(id, 0, claim)).toBe(true);
+      expect(db.statusContentVersion()).toBe(version);
+      db.claimNextQueuedRun(["sync"], "ingesting", claim);
+      expect(db.failRun(id, "stale", undefined, null, claim)).toBe(false);
+      db.recordCheckpointError("slack", "T1", "offline");
+      expect(db.failRun(id, "offline", undefined, null, { ...claim, attempt: 2 })).toBe(true);
+      expect(db.getLatestSyncRunError("slack", "T1")?.error_message).toBe("offline");
+      expect(db.getCheckpoint("slack", "T1")).toMatchObject({
+        last_error_summary: "offline",
+        last_success_at: 100,
+      });
+      expect(db.statusContentVersion()).toBe(version);
+    } finally {
+      db.close();
+    }
+  });
+
   it("does not expose mutable cached values", () => {
     const { db, cache } = fixture();
     try {
