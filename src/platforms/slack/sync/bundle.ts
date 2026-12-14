@@ -5,6 +5,14 @@ import { SlackHelperClient, SlackHelperError } from "../helper/client.js";
 import type { SlackMessagePageOptions, SlackMessagesResult, SlackTransport } from "../transport.js";
 import type { SlackConversation, SlackCredentials, SlackMessage, SlackUser } from "../types.js";
 import {
+  advanceDiscovery,
+  discoverConversations,
+  nextConversationFamily,
+  parseSlackDiscovery,
+  type SlackConversationFamily,
+  type SlackDiscovery,
+} from "./discovery.js";
+import {
   buildSlackContactEvents,
   buildSlackConversationEvent,
   buildSlackMessageEvents,
@@ -25,16 +33,10 @@ const DEFAULT_SLACK_CHANNEL_HISTORY_DAYS = 0;
 const DEFAULT_SLACK_API_PAGES_PER_RUN = 25;
 
 type SlackScanMode = "full" | "incremental";
-type SlackConversationFamily = "direct" | "channels";
-
-const SLACK_FULL_SCAN_FAMILIES: SlackConversationFamily[] = ["direct", "channels"];
-const SLACK_CONVERSATION_TYPES: Record<SlackConversationFamily, string> = {
-  direct: "im,mpim",
-  channels: "public_channel,private_channel",
-};
 
 export interface SlackScanCursor {
   mode: SlackScanMode;
+  discovery?: SlackDiscovery;
   repairHistory?: boolean;
   startedAt: number;
   oldestMs: number;
@@ -59,6 +61,7 @@ export interface SlackSourceCursor {
   lastSyncAt?: number;
   knownConversationIds?: string[];
   hydratedConversationIds?: string[];
+  deferredConversationIds?: string[];
   scan?: SlackScanCursor;
 }
 
@@ -152,13 +155,6 @@ function inferConversationFamily(
     return "direct";
   }
   return "channels";
-}
-
-function nextConversationFamily(
-  family: SlackConversationFamily,
-): SlackConversationFamily | undefined {
-  const index = SLACK_FULL_SCAN_FAMILIES.indexOf(family);
-  return index >= 0 ? SLACK_FULL_SCAN_FAMILIES[index + 1] : undefined;
 }
 
 function parseStringArray(value: unknown): string[] {
@@ -261,6 +257,7 @@ function parseSlackSourceCursor(raw: unknown): SlackSourceCursor | undefined {
           }
           return {
             mode,
+            discovery: parseSlackDiscovery(parsed.discovery),
             repairHistory: parsed.repairHistory === true ? true : undefined,
             startedAt,
             oldestMs,
@@ -317,19 +314,7 @@ function parseSlackSourceCursor(raw: unknown): SlackSourceCursor | undefined {
         })()
       : undefined;
 
-  if (!teamId || !selfUserId) {
-    if (lastSyncAt == null && !scan) {
-      return undefined;
-    }
-    return {
-      teamId,
-      selfUserId,
-      lastSyncAt,
-      knownConversationIds,
-      hydratedConversationIds,
-      scan,
-    };
-  }
+  if ((!teamId || !selfUserId) && lastSyncAt == null && !scan) return undefined;
 
   return {
     teamId,
@@ -337,6 +322,7 @@ function parseSlackSourceCursor(raw: unknown): SlackSourceCursor | undefined {
     lastSyncAt,
     knownConversationIds,
     hydratedConversationIds,
+    deferredConversationIds: parseStringArray(value.deferredConversationIds),
     scan,
   };
 }
@@ -874,7 +860,7 @@ async function syncWorkspace(
   const apiPageBudget = positiveInt(options?.apiPageBudget ?? DEFAULT_SLACK_API_PAGES_PER_RUN, 25);
 
   const mode: SlackScanMode = previousLastSyncAt && previousLastSyncAt > 0 ? "incremental" : "full";
-  const scan: SlackScanCursor = savedCursor?.scan ?? {
+  let scan: SlackScanCursor = savedCursor?.scan ?? {
     mode,
     startedAt: observedBase,
     oldestMs: getOldestMessageMs(mode, previousLastSyncAt),
@@ -896,6 +882,19 @@ async function syncWorkspace(
   const knownConversationIds = new Set(savedCursor?.knownConversationIds ?? []);
   const hydratedConversationIds = new Set(savedCursor?.hydratedConversationIds ?? []);
 
+  // Retry inaccessible conversations after one complete incremental sweep. Otherwise
+  // a blocked repair can repeatedly restart discovery and starve every later page.
+  const deferred = new Set(savedCursor?.deferredConversationIds ?? []);
+  const needsHistory = (id: string) => !hydratedConversationIds.has(id) && !deferred.has(id);
+  const checkpoint = (lastSyncAt: number | undefined): SlackSourceCursor => ({
+    teamId,
+    selfUserId,
+    lastSyncAt,
+    knownConversationIds: Array.from(knownConversationIds).sort(),
+    hydratedConversationIds: Array.from(hydratedConversationIds).sort(),
+    ...(deferred.size && { deferredConversationIds: [...deferred] }),
+  });
+
   if (scan.mode === "full" && !scan.usersComplete) {
     const users = await listAllUsers(client);
     rawEvents.push(...buildSlackContactEvents(teamId, accountKey, observedBase, users));
@@ -905,34 +904,15 @@ async function syncWorkspace(
     scan.usersComplete = true;
   }
 
-  const conversationPages =
-    scan.mode === "incremental"
-      ? await Promise.all(
-          SLACK_FULL_SCAN_FAMILIES.map(async (family) => ({
-            family,
-            page: await client.listConversations(
-              SLACK_CONVERSATION_TYPES[family],
-              undefined,
-              conversationPageLimit,
-            ),
-          })),
-        )
-      : [
-          {
-            family: scan.conversationFamily ?? "direct",
-            page: await client.listConversations(
-              SLACK_CONVERSATION_TYPES[scan.conversationFamily ?? "direct"],
-              scan.conversationCursor ?? undefined,
-              conversationPageLimit,
-            ),
-          },
-        ];
-
-  for (const { page, family } of conversationPages) {
+  const conversationPages = await discoverConversations(client, conversationPageLimit, scan);
+  let continuation: SlackScanCursor | undefined;
+  const incremental: SlackDiscovery = {};
+  for (const item of conversationPages) {
+    const { page, family, cursor, prior } = item;
     const orderedConversations = [...page.conversations].sort(compareConversationPriority);
     if (scan.mode === "incremental") {
-      const missingHistoryIndex = orderedConversations.findIndex(
-        (conversation) => !hydratedConversationIds.has(conversation.id),
+      const missingHistoryIndex = orderedConversations.findIndex((conversation) =>
+        needsHistory(conversation.id),
       );
       if (missingHistoryIndex >= 0) {
         // A recent account checkpoint proves nothing about older messages in this channel.
@@ -941,13 +921,35 @@ async function syncWorkspace(
         scan.repairHistory = true;
         scan.oldestMs = 0;
         scan.conversationFamily = family;
-        scan.conversationCursor = null;
+        scan.conversationCursor = cursor ?? null;
         scan.conversationIndex = missingHistoryIndex;
       }
     }
     if (scan.mode === "full") {
-      if (orderedConversations.length === 0) {
-        continue;
+      // Keep only state that survives changing pages. An expired cursor invalidates
+      // both the old conversation index and the in-progress message proof.
+      const current: SlackScanCursor = {
+        mode: "full",
+        repairHistory: scan.repairHistory,
+        startedAt: scan.startedAt,
+        oldestMs: scan.oldestMs,
+        usersComplete: scan.usersComplete,
+        conversationFamily: family,
+        conversationCursor: cursor ?? null,
+        discovery: prior ? { [family]: prior } : undefined,
+      };
+      if (scan.conversationCursor && !cursor) scan = current;
+      function followingPage(): SlackScanCursor | undefined {
+        // Preserve the full scan's treatment of a dangling cursor on an empty page.
+        const progress = page.conversations.length ? advanceDiscovery(item) : undefined;
+        const following = progress ? family : nextConversationFamily(family);
+        if (!following) return undefined;
+        return {
+          ...current,
+          conversationFamily: following,
+          conversationCursor: progress?.cursor ?? null,
+          discovery: progress ? { [family]: progress } : undefined,
+        };
       }
 
       let conversationIndex = Math.max(0, scan.conversationIndex ?? 0);
@@ -960,17 +962,20 @@ async function syncWorkspace(
         }
       }
 
-      if (conversationIndex >= orderedConversations.length) {
+      if (orderedConversations.length && conversationIndex >= orderedConversations.length) {
         conversationIndex = orderedConversations.length - 1;
       }
 
       while (
         conversationIndex < orderedConversations.length &&
-        hydratedConversationIds.has(orderedConversations[conversationIndex].id)
+        !needsHistory(orderedConversations[conversationIndex].id)
       ) {
         conversationIndex += 1;
       }
-      if (conversationIndex >= orderedConversations.length) continue;
+      if (conversationIndex >= orderedConversations.length) {
+        continuation = followingPage();
+        break;
+      }
 
       const conversation = orderedConversations[conversationIndex];
       const conversationOldestMs = getConversationHistoryOldestMs(
@@ -1049,41 +1054,22 @@ async function syncWorkspace(
         !messageBatch.repliesError
       ) {
         hydratedConversationIds.add(conversation.id);
+      } else if (messageBatch.historyError || messageBatch.repliesError) {
+        deferred.add(conversation.id);
       }
 
-      let sourceCursor: SlackSourceCursor;
-      let hasMore = false;
-      const nextCursor = page.conversations.length > 0 ? page.nextCursor || null : null;
-      const nextFamily = nextConversationFamily(family);
-
       if (!messageBatch.complete) {
-        hasMore = true;
         const proofKind =
           messageBatch.resumeState.conversationPhase === "threads" ? "replies" : "messages";
-        sourceCursor = {
-          teamId,
-          selfUserId,
-          lastSyncAt: previousLastSyncAt,
-          knownConversationIds: Array.from(knownConversationIds).sort(),
-          hydratedConversationIds: Array.from(hydratedConversationIds).sort(),
-          scan: {
-            mode: scan.mode,
-            repairHistory: scan.repairHistory,
-            startedAt: scan.startedAt,
-            oldestMs: scan.oldestMs,
-            usersComplete: scan.usersComplete,
-            conversationFamily: family,
-            conversationCursor: scan.conversationCursor ?? null,
-            conversationIndex,
-            activeConversationId: conversation.id,
-          },
-        };
         return {
           sourceAccounts,
           rawEvents,
-          sourceCursor,
+          sourceCursor: {
+            ...checkpoint(previousLastSyncAt),
+            scan: { ...current, conversationIndex, activeConversationId: conversation.id },
+          },
           syncMode: scan.mode,
-          hasMore,
+          hasMore: true,
           continuation: {
             reason: "scoped_proof_continuation",
             detail: "Slack conversation history or replies proof is still running",
@@ -1095,91 +1081,19 @@ async function syncWorkspace(
           },
           proofs: slackConversationProofs.flatMap(buildSlackBackfillSyncProofs),
         };
-      } else if (conversationIndex + 1 < orderedConversations.length) {
-        hasMore = true;
-        sourceCursor = {
-          teamId,
-          selfUserId,
-          lastSyncAt: previousLastSyncAt,
-          knownConversationIds: Array.from(knownConversationIds).sort(),
-          hydratedConversationIds: Array.from(hydratedConversationIds).sort(),
-          scan: {
-            ...scan,
-            usersComplete: scan.usersComplete,
-            conversationFamily: family,
-            conversationCursor: scan.conversationCursor ?? null,
-            conversationIndex: conversationIndex + 1,
-            activeConversationId: undefined,
-            historyCursor: undefined,
-            historyComplete: undefined,
-            conversationPhase: undefined,
-            threadRootCount: undefined,
-            completedThreadCount: undefined,
-            pendingThreadTs: undefined,
-            activeThreadTs: undefined,
-            repliesCursor: undefined,
-          },
-        };
-      } else {
-        const nextScanFamily = nextCursor != null ? family : nextFamily;
-        if (nextScanFamily) {
-          hasMore = true;
-          sourceCursor = {
-            teamId,
-            selfUserId,
-            lastSyncAt: previousLastSyncAt,
-            knownConversationIds: Array.from(knownConversationIds).sort(),
-            hydratedConversationIds: Array.from(hydratedConversationIds).sort(),
-            scan: {
-              ...scan,
-              usersComplete: scan.usersComplete,
-              conversationFamily: nextScanFamily,
-              conversationCursor: nextCursor != null ? nextCursor : null,
-              conversationIndex: undefined,
-              activeConversationId: undefined,
-              historyCursor: undefined,
-              historyComplete: undefined,
-              conversationPhase: undefined,
-              threadRootCount: undefined,
-              completedThreadCount: undefined,
-              pendingThreadTs: undefined,
-              activeThreadTs: undefined,
-              repliesCursor: undefined,
-            },
-          };
-        } else {
-          sourceCursor = {
-            teamId,
-            selfUserId,
-            lastSyncAt: scan.repairHistory ? previousLastSyncAt : scan.startedAt,
-            knownConversationIds: Array.from(knownConversationIds).sort(),
-            hydratedConversationIds: Array.from(hydratedConversationIds).sort(),
-          };
-        }
       }
-
-      return {
-        sourceAccounts,
-        rawEvents,
-        sourceCursor,
-        syncMode: scan.mode,
-        hasMore,
-        continuation: hasMore
-          ? {
-              reason: "account_pagination",
-              detail: "Slack conversation scan page remains",
-              scope: {
-                kind: "account",
-                key: "conversations",
-                proofKind: "discovery",
-              },
-            }
-          : undefined,
-        proofs: slackConversationProofs.flatMap(buildSlackBackfillSyncProofs),
-      };
+      continuation =
+        conversationIndex + 1 < orderedConversations.length
+          ? { ...current, conversationIndex: conversationIndex + 1 }
+          : followingPage();
+      break;
     }
 
+    const progress = advanceDiscovery(item);
+    if (progress) incremental[family] = progress;
+
     for (const conversation of orderedConversations) {
+      if (deferred.has(conversation.id)) continue;
       const isKnownConversation = knownConversationIds.has(conversation.id);
       knownConversationIds.add(conversation.id);
       if (
@@ -1252,40 +1166,16 @@ async function syncWorkspace(
     }
   }
 
-  let sourceCursor: SlackSourceCursor = {
-    teamId,
-    selfUserId,
-    lastSyncAt: scan.repairHistory ? previousLastSyncAt : scan.startedAt,
-    knownConversationIds: Array.from(knownConversationIds).sort(),
-    hydratedConversationIds: Array.from(hydratedConversationIds).sort(),
-  };
-  let hasMore = false;
-
-  if (scan.mode === "full") {
-    const currentFamily = scan.conversationFamily ?? "direct";
-    const currentPage = conversationPages[0].page;
-    // Slack can return an empty page with a dangling cursor once it has exhausted
-    // the current conversation family that the token can actually access.
-    const nextCursor = currentPage.conversations.length > 0 ? currentPage.nextCursor || null : null;
-    const nextFamily = nextConversationFamily(currentFamily);
-    const nextScanFamily = nextCursor != null ? currentFamily : nextFamily;
-
-    if (nextScanFamily) {
-      hasMore = true;
-      sourceCursor = {
-        ...sourceCursor,
-        lastSyncAt: previousLastSyncAt,
-        scan: {
-          ...scan,
-          usersComplete: scan.usersComplete,
-          conversationFamily: nextScanFamily,
-          conversationCursor: nextCursor != null ? nextCursor : null,
-          conversationIndex: undefined,
-          activeConversationId: undefined,
-        },
-      };
-    }
+  if (scan.mode === "incremental") {
+    if (incremental.direct || incremental.channels)
+      continuation = { ...scan, discovery: incremental };
+    else deferred.clear();
   }
+  const hasMore = !!continuation;
+  const sourceCursor = checkpoint(
+    hasMore || scan.repairHistory ? previousLastSyncAt : scan.startedAt,
+  );
+  if (continuation) sourceCursor.scan = continuation;
 
   return {
     sourceAccounts,
