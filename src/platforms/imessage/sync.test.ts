@@ -346,7 +346,7 @@ describe("imessage worker loader resolution", () => {
         .run("corrected", 9000000001n);
       const edited = build(initial.sourceCursor);
       ingest(edited);
-      expect(edited.sourceCursor).toEqual(initial.sourceCursor);
+      expect(edited.sourceCursor).toMatchObject({ rowId: 4, callPk: 0, mutationRowId: 0 });
       expect(edited.rawEvents.find((e) => e.entityKind === "message")?.payload).toMatchObject({
         content: "corrected",
         isEdited: true,
@@ -384,11 +384,8 @@ describe("imessage worker loader resolution", () => {
         local.orm().get(sql`SELECT COUNT(*) AS n FROM message_reactions WHERE is_active = 1`),
       ).toEqual({ n: 0 });
       const repeat = build(deleted.sourceCursor);
-      expect(
-        repeat.rawEvents.filter((e) => e.entityKind === "message").map((e) => e.dedupeKey),
-      ).toEqual(
-        deleted.rawEvents.filter((e) => e.entityKind === "message").map((e) => e.dedupeKey),
-      );
+      expect(repeat.rawEvents).toEqual([]);
+      expect(repeat.sourceCursor).toEqual(deleted.sourceCursor);
       ingest(repeat);
       expect(read()).toEqual(expected);
       rebuildProjectedState(local);
@@ -446,6 +443,14 @@ describe("imessage worker loader resolution", () => {
       source.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (2, 4)").run();
       const arrived = build(edited.sourceCursor);
       expect(conversationKeys(arrived)).toEqual(["2"]);
+      expect(
+        arrived.rawEvents.filter((e) => e.entityKind === "message").map((e) => e.externalEntityId),
+      ).toEqual(["message-new"]);
+      source.exec("UPDATE message SET text = 'corrected again' WHERE ROWID = 2");
+      const corrected = build(arrived.sourceCursor);
+      expect(corrected.rawEvents.find((e) => e.entityKind === "message")?.payload).toMatchObject({
+        content: "corrected again",
+      });
     } finally {
       source.close();
     }
