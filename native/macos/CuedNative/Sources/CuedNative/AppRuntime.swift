@@ -308,125 +308,38 @@ private func readSingletonLockState(path: String, staleMs: Int = appSingletonLoc
   return (running, running ? metadata.pid : nil, metadata.updatedAt)
 }
 
-private func normalizeFileSystemPath(_ path: String) -> String {
-  URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
-}
-
-private func extractAppBundlePath(from command: String) -> String? {
-  guard let range = command.range(of: "/Cued.app/") else {
+// The lease belongs to a Cued home, independent of which copy was launched.
+// Only an explicit install or update should replace a running app.
+@MainActor
+func acquireMenuBarLease(path: String, reopen: (Int?) -> Void) throws -> SingletonLockLease? {
+  do {
+    return try SingletonLockLease.acquire(
+      path: path,
+      kind: "menu-bar",
+      version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+      probe: { owner in
+        guard let bundleIdentifier = Bundle.main.bundleIdentifier else { return false }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+          .contains { app in
+            app.processIdentifier != currentPID
+              && (owner == nil || owner?.pid == Int(app.processIdentifier))
+          }
+      }
+    )
+  } catch SingletonLockError.held(let owner) {
+    reopen(owner?.pid)
     return nil
   }
-  let prefix = command[..<range.upperBound]
-  guard let start = prefix.lastIndex(of: " ") else {
-    return String(prefix.dropLast())
-  }
-  return String(prefix[prefix.index(after: start)..<prefix.index(before: prefix.endIndex)])
 }
 
-private func looksLikeCuedDaemonCommand(_ command: String) -> Bool {
-  command.contains("/Cued.app/")
-    && (
-      command.contains("/Contents/MacOS/CuedDaemon")
-        || command.contains("/Contents/Resources/cued-cli daemon")
-        || command.contains("dist/cli.js daemon")
-    )
-}
-
-private func terminateCompetingDaemonProcesses(currentAppPath: String) {
-  let normalizedCurrentAppPath = normalizeFileSystemPath(currentAppPath)
-  let currentPID = Int(ProcessInfo.processInfo.processIdentifier)
-
-  let process = Process()
-  process.executableURL = URL(fileURLWithPath: "/bin/ps")
-  process.arguments = ["-axo", "pid=,command="]
-  let stdout = Pipe()
-  process.standardOutput = stdout
-  process.standardError = nil
-  do {
-    try process.run()
-  } catch {
-    return
-  }
-
-  let data = stdout.fileHandleForReading.readDataToEndOfFile()
-  process.waitUntilExit()
-
-  guard process.terminationStatus == 0 else {
-    return
-  }
-
-  guard let output = String(data: data, encoding: .utf8) else {
-    return
-  }
-
-  var terminatedPIDs: [Int] = []
-  for rawLine in output.split(separator: "\n") {
-    let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !line.isEmpty, let splitIndex = line.firstIndex(where: \.isWhitespace) else {
-      continue
-    }
-    let pidText = line[..<splitIndex].trimmingCharacters(in: .whitespacesAndNewlines)
-    let command = line[splitIndex...].trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let pid = Int(pidText), pid > 0, pid != currentPID, looksLikeCuedDaemonCommand(command) else {
-      continue
-    }
-
-    guard let appPath = extractAppBundlePath(from: command) else {
-      continue
-    }
-    let normalizedAppPath = normalizeFileSystemPath(appPath)
-    let shouldTerminate =
-      normalizedAppPath != normalizedCurrentAppPath
-        || normalizedAppPath.contains("/.Trash/")
-        || normalizedAppPath.contains("/Trash/")
-        || !FileManager.default.fileExists(atPath: appPath)
-    guard shouldTerminate else {
-      continue
-    }
-
-    if Darwin.kill(pid_t(pid), SIGTERM) == 0 || errno == ESRCH {
-      terminatedPIDs.append(pid)
-    }
-  }
-
-  guard !terminatedPIDs.isEmpty else {
-    return
-  }
-
-  let deadline = currentTimeMs() + 5_000
-  let socketPath = "\(configuredCuedHomePath())/cued.sock"
-  while currentTimeMs() < deadline {
-    let anyRunning = terminatedPIDs.contains { isProcessRunning($0) }
-    let lockOwnerPID = SingletonLockLease.read(path: configuredDaemonLockPath())?.pid
-    let lockHeldByCompetingPID = lockOwnerPID.map { terminatedPIDs.contains($0) } ?? false
-    let socketExists = FileManager.default.fileExists(atPath: socketPath)
-    if !anyRunning && !lockHeldByCompetingPID && !socketExists {
-      break
-    }
-    usleep(100_000)
-  }
-}
-
-private func activateExistingCuedApp() {
-  guard let bundleIdentifier = Bundle.main.bundleIdentifier else {
-    return
-  }
-
-  let currentPID = ProcessInfo.processInfo.processIdentifier
-  for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
-  where app.processIdentifier != currentPID {
-    _ = app.activate(options: [.activateIgnoringOtherApps])
-  }
-}
-
-private func signalExistingMenuBarInstance() {
+private func signalExistingMenuBarInstance(_ pid: Int?) {
   DistributedNotificationCenter.default().postNotificationName(
     menuBarReopenNotificationName,
-    object: nil,
+    object: pid.map(String.init),
     userInfo: nil,
     options: [.deliverImmediately]
   )
-  activateExistingCuedApp()
 }
 
 struct AppIntegrationStatus {
@@ -1346,6 +1259,10 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
   }
 
   @objc private func handleMenuBarReopenNotification(_ notification: Notification) {
+    // Earlier launchers sent an untargeted notification.
+    if let target = notification.object as? String, target != String(menuBarLease.metadata.pid) {
+      return
+    }
     presentCuedOpen()
   }
 
@@ -1723,30 +1640,10 @@ func runMenuBarApp() throws {
   let dbPath = environmentPath("CUED_DB_PATH")
     ?? (Bundle.main.object(forInfoDictionaryKey: "CuedDBPath") as? String)
     ?? configuredCuedDBPath()
-  let bundlePath = Bundle.main.bundlePath.trimmingCharacters(in: .whitespacesAndNewlines)
-  if !bundlePath.isEmpty {
-    terminateCompetingDaemonProcesses(currentAppPath: bundlePath)
-  }
-  let menuBarLease: SingletonLockLease
-  do {
-    menuBarLease = try SingletonLockLease.acquire(
-      path: configuredMenuBarLockPath(),
-      kind: "menu-bar",
-      version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-      probe: { _ in
-        guard let bundleIdentifier = Bundle.main.bundleIdentifier else {
-          return false
-        }
-        let currentPID = ProcessInfo.processInfo.processIdentifier
-        return NSRunningApplication
-          .runningApplications(withBundleIdentifier: bundleIdentifier)
-          .contains { $0.processIdentifier != currentPID }
-      }
-    )
-  } catch SingletonLockError.held {
-    signalExistingMenuBarInstance()
-    Darwin.exit(0)
-  }
+  guard let menuBarLease = try acquireMenuBarLease(
+    path: configuredMenuBarLockPath(),
+    reopen: signalExistingMenuBarInstance
+  ) else { return }
 
   let app = NSApplication.shared
   let delegate = MenuBarAppController(
