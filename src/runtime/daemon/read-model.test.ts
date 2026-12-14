@@ -73,19 +73,32 @@ describe("daemon read model", () => {
     expect(changes).toEqual(["aggregates", "aggregates"]);
   });
 
-  it("collapses overlapping refreshes and counts again if a write landed meanwhile", async () => {
-    const first = deferred<StatusAggregates>();
-    const pending = [first.promise, Promise.resolve(aggregates(2))];
-    const { db, model, run } = createModel(async () => pending.shift());
-    const inFlight = model.refreshAggregates();
-    void model.refreshAggregates();
-    expect(run).toHaveBeenCalledTimes(1);
-
-    db.version += 1;
-    first.resolve(aggregates(1));
-    await inFlight;
-    await vi.waitFor(() => expect(model.aggregates?.overview.messages).toBe(2));
-    expect(run).toHaveBeenCalledTimes(2);
+  it("coalesces writes during a count even if publishing status immediately requests another", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = deferred<StatusAggregates>();
+      let version = 1;
+      const run = vi.fn(async () => aggregates(version)).mockReturnValueOnce(first.promise);
+      const model = new DaemonReadModel(
+        { statusContentVersion: () => version },
+        { run: run as never, close: async () => {} },
+        { onChange: () => void model.refreshAggregates() },
+      );
+      const inFlight = model.refreshAggregates();
+      void model.refreshAggregates();
+      version++;
+      first.resolve(aggregates(1));
+      await inFlight;
+      version++;
+      void model.refreshAggregates();
+      expect(run).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersToNextTimerAsync();
+      expect(model.aggregates?.overview.messages).toBe(3);
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not retry by itself when the worker fails", async () => {
@@ -102,14 +115,19 @@ describe("daemon read model", () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 
-  it("stays quiet once closed", async () => {
-    const { model, errors, run } = createModel(async () => {
-      throw new Error("worker closed");
-    });
+  it.each(["resolves", "rejects"])("stays quiet when a count %s after close", async (outcome) => {
+    const count = deferred<StatusAggregates>();
+    const { model, changes, errors, run } = createModel(() => count.promise);
+    const inFlight = model.refreshAggregates();
     model.close();
+    if (outcome === "resolves") count.resolve(aggregates(1));
+    else count.reject(new Error("worker closed"));
+    await inFlight;
     await model.refreshAggregates();
-    expect(run).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(changes).toEqual([]);
     expect(errors).toEqual([]);
+    expect(model.aggregates).toBeNull();
   });
 
   it("reuses a fresh access probe and re-probes a stale one", async () => {

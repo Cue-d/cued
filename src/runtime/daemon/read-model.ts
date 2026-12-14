@@ -2,6 +2,7 @@ import type { CuedDatabase } from "../../db/database.js";
 import type { DbWorker } from "../../db/db-worker.js";
 import type { LocalAccess, StatusAggregates } from "../../db/db-worker-jobs.js";
 import { GlobalCuedSkillMonitor } from "../../skills/install.js";
+import { MENU_BAR_STATUS_EVENT_DEBOUNCE_MS } from "./settings.js";
 
 const DEFAULT_LOCAL_ACCESS_MAX_AGE_MS = 3_000;
 
@@ -23,6 +24,7 @@ export class DaemonReadModel {
   private latestAggregates: StatusAggregates | null = null;
   private aggregatesVersion: number | null = null;
   private aggregatesRefresh: Promise<void> | null = null;
+  private aggregateRetry: NodeJS.Timeout | null = null;
   private latestLocalAccess: LocalAccess | null = null;
   private localAccessProbedAt = Number.NEGATIVE_INFINITY;
   private localAccessRefresh: Promise<LocalAccess> | null = null;
@@ -62,7 +64,7 @@ export class DaemonReadModel {
    * calls collapse into the refresh already running plus at most one more.
    */
   refreshAggregates(): Promise<void> {
-    if (this.closed) {
+    if (this.closed || this.aggregateRetry) {
       return Promise.resolve();
     }
     if (this.aggregatesRefresh) {
@@ -74,16 +76,22 @@ export class DaemonReadModel {
     }
     this.aggregatesRefresh = this.executor.run("statusAggregates").then(
       (aggregates) => {
+        this.aggregatesRefresh = null;
+        if (this.closed) return;
         const changed = JSON.stringify(aggregates) !== JSON.stringify(this.latestAggregates);
         this.latestAggregates = aggregates;
         this.aggregatesVersion = version;
-        this.aggregatesRefresh = null;
+        if (this.db.statusContentVersion() !== version) {
+          // A busy writer can invalidate every full history scan. Schedule one trailing
+          // count before emitting: the status writer can call us back synchronously.
+          this.aggregateRetry = setTimeout(() => {
+            this.aggregateRetry = null;
+            void this.refreshAggregates();
+          }, MENU_BAR_STATUS_EVENT_DEBOUNCE_MS);
+          this.aggregateRetry.unref();
+        }
         if (changed) {
           this.emit("aggregates");
-        }
-        if (!this.closed && this.db.statusContentVersion() !== version) {
-          // Something was written while the count ran; count again so we converge.
-          void this.refreshAggregates();
         }
       },
       (error) => {
@@ -101,6 +109,7 @@ export class DaemonReadModel {
   /** Stops refreshing. Call before closing the worker so shutdown does not log failures. */
   close(): void {
     this.closed = true;
+    if (this.aggregateRetry) clearTimeout(this.aggregateRetry);
   }
 
   /** Contacts/Messages access as of the last probe, or null before the first one lands. */
