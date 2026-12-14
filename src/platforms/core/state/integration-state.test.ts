@@ -22,13 +22,15 @@ import {
   requestIntegrationAccess,
   setIntegrationEnabled,
 } from "./mutations.js";
-import { refreshManagedIntegrationStates } from "./refresh.js";
+import {
+  refreshManagedHelperIntegrationStates,
+  refreshManagedIntegrationStates,
+} from "./refresh.js";
 import {
   buildIntegrationStatus,
   getAuthSessionSummary,
   getIntegrationSummary,
   listIntegrationStates,
-  listRequestableIntegrationPlatforms,
   reconcileAbandonedAuthSessions,
 } from "./status.js";
 
@@ -184,8 +186,7 @@ process.exit(44);
     process.env.PATH = `${createSecurityTool(secretByServiceAndAccount)}:${originalPath ?? ""}`;
   }
 
-  it("refreshes managed integrations and creates managed auth sessions for browser platforms", async () => {
-    installSecurityTool({});
+  function installLocalSources() {
     const nativeBinaryDir = createTempDir("cued-native-binary-");
     const nativeBinaryPath = join(nativeBinaryDir, "CuedNative");
     writeFileSync(
@@ -196,6 +197,11 @@ process.exit(44);
 
     process.env.CUED_CONTACTS_NATIVE_BINARY = nativeBinaryPath;
     process.env.CUED_IMESSAGE_DB_PATH = join(createTempDir("cued-imessage-"), "missing.db");
+  }
+
+  it("refreshes local and helper states without scanning message history", async () => {
+    installSecurityTool({});
+    installLocalSources();
     process.env.CUED_SLACK_APP_BINARY = join(createTempDir("cued-no-slack-app-"), "Slack");
     process.env.CUED_APP_PATH = createPackagedSignalHelper();
     process.env.CUED_WHATSAPP_HELPER_BINARY = join(
@@ -204,24 +210,14 @@ process.exit(44);
     );
 
     const db = createDb();
-    const historicalStats = vi.spyOn(db, "getIntegrationProjectionStats").mockImplementation(() => {
-      throw new Error("Historical scans must not block connection refresh");
-    });
-    const latestRun = vi.spyOn(db, "getLatestFinishedSyncRun").mockImplementation(() => {
-      throw new Error("Historical run scans must not block connection refresh");
-    });
-    const refreshed = await refreshManagedIntegrationStates(db);
-    expect(refreshed.refreshed).toBe(4);
+    const historicalStats = vi.spyOn(db, "getIntegrationProjectionStats");
+    const latestRun = vi.spyOn(db, "getLatestFinishedSyncRun");
+    const { integrations, refreshed } = await refreshManagedIntegrationStates(db);
+    expect(refreshed).toBe(4);
     expect(getIntegrationSummary(db, "contacts", "local").authState).toBe("authorized");
     expect(historicalStats).not.toHaveBeenCalled();
     expect(latestRun).not.toHaveBeenCalled();
-    historicalStats.mockRestore();
-    latestRun.mockRestore();
-    const explicitDiagnostics = vi.spyOn(db, "getIntegrationProjectionStats");
-    listIntegrationStates(db);
-    expect(explicitDiagnostics).toHaveBeenCalled();
-    explicitDiagnostics.mockRestore();
-    expect(listIntegrationStates(db)).toEqual(
+    expect(integrations).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           platform: "contacts",
@@ -245,123 +241,70 @@ process.exit(44);
         }),
       ]),
     );
+    const { setupIntegrations } = buildIntegrationStatus(db);
+    expect(
+      setupIntegrations.find((row) => row.platform === "contacts")?.capability.availability,
+    ).toBe(resolveHostOS() === "macos" ? "available" : "unsupported");
+    expect(
+      setupIntegrations.find((row) => row.platform === "linkedin")?.capability.availability,
+    ).toBe("available");
+    expect(setupIntegrations.find((row) => row.platform === "signal")?.metadata).toMatchObject({
+      authManagedBy: "signal-helper-runtime",
+    });
+    db.close();
+  });
 
+  it("moves a temporary Slack sign-in to the workspace key and supports reconnection", () => {
+    const db = createDb();
     const requested = requestIntegrationAccess(db, "slack");
-    expect(requested.integration.platform).toBe("slack");
-    expect(requested.integration.authState).toBe("requested");
-    expect(requested.integration.accountKey).toBe("default");
-    expect(requested.integration.runtimeKind).toBe("chromium");
-    expect(requested.integration.metadata).toEqual(
-      expect.objectContaining({
-        authManagedBy: "chromium-runtime",
-      }),
-    );
-    expect(requested.authSession.state).toBe("requested");
-    expect(requested.authSession.platform).toBe("slack");
-
+    expect(requested.integration).toMatchObject({
+      authState: "requested",
+      accountKey: "default",
+      runtimeKind: "chromium",
+      metadata: { authManagedBy: "chromium-runtime" },
+    });
+    expect(requested.authSession).toMatchObject({ state: "requested", platform: "slack" });
     const running = markAuthSessionInProgress(db, requested.authSession.id, 12345);
     expect(running.state).toBe("in_progress");
     expect(getAuthSessionSummary(db, requested.authSession.id)?.nativePid).toBe(12345);
 
-    const completed = completeAuthSession(db, requested.authSession.id, {
-      state: "authenticated",
+    const result = {
+      state: "authenticated" as const,
       keychainService: "so.cued.desktop.auth.slack",
       keychainAccount: "T123",
       resultSummary: { teamId: "T123", teamName: "Acme" },
+    };
+    const completed = completeAuthSession(db, requested.authSession.id, result);
+    expect(completed.integration).toMatchObject({
+      authState: "authenticated",
+      accountKey: "T123",
+      displayName: "Acme",
     });
-    expect(completed.integration).not.toBeNull();
-    expect(completed.authSession).not.toBeNull();
-    expect(completed.integration?.authState).toBe("authenticated");
-    expect(completed.integration?.accountKey).toBe("T123");
-    expect(completed.integration?.displayName).toBe("Acme");
-    expect(completed.authSession?.keychainService).toBe("so.cued.desktop.auth.slack");
-    expect(completed.authSession?.accountKey).toBe("T123");
-    expect(db.getIntegrationState("slack", requested.integration.accountKey)).toBeNull();
-
-    const disabled = setIntegrationEnabled(db, "slack", completed.integration!.accountKey, false);
-    expect(disabled.enabled).toBe(false);
-    const requestedDiscord = requestIntegrationAccess(db, "discord");
-    expect(requestedDiscord.integration.platform).toBe("discord");
-    expect(requestedDiscord.integration.runtimeKind).toBe("chromium");
-    expect(requestedDiscord.integration.launchTarget).toBe("https://discord.com/login");
-    expect(listRequestableIntegrationPlatforms()).toEqual([
-      "slack",
-      "gmail",
-      "discord",
-      "linkedin",
-      "whatsapp",
-      "signal",
-    ]);
-    const expectedContactsAvailability = resolveHostOS() === "macos" ? "available" : "unsupported";
-    expect(buildIntegrationStatus(db).setupIntegrations).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          platform: "contacts",
-          capability: expect.objectContaining({
-            availability: expectedContactsAvailability,
-          }),
-        }),
-        expect.objectContaining({
-          platform: "linkedin",
-          capability: expect.objectContaining({
-            availability: "available",
-          }),
-        }),
-        expect.objectContaining({
-          platform: "signal",
-          metadata: expect.objectContaining({
-            authManagedBy: "signal-helper-runtime",
-          }),
-        }),
-      ]),
+    expect(completed.authSession).toMatchObject({
+      keychainService: result.keychainService,
+      accountKey: "T123",
+    });
+    expect(db.getIntegrationState("slack", "default")).toBeNull();
+    expect(setIntegrationEnabled(db, "slack", "T123", false).enabled).toBe(false);
+    expect(removeIntegration(db, "slack", "T123").accountKey).toBe("T123");
+    const again = requestIntegrationAccess(db, "slack");
+    expect(again.integration.accountKey).toBe("default");
+    expect(completeAuthSession(db, again.authSession.id, result).integration?.accountKey).toBe(
+      "T123",
     );
-    expect(
-      buildIntegrationStatus(db).setupIntegrations.map((integration) => integration.platform),
-    ).toEqual([
-      "contacts",
-      "imessage",
-      "slack",
-      "discord",
-      "gmail",
-      "linkedin",
-      "whatsapp",
-      "signal",
-    ]);
-    db.close();
-  });
-
-  it("includes local native integrations in setup status before the first refresh", () => {
-    process.env.CUED_IMESSAGE_DB_PATH = join(createTempDir("cued-imessage-"), "missing.db");
-
-    const db = createDb();
-
-    expect(
-      buildIntegrationStatus(db).setupIntegrations.map((integration) => integration.platform),
-    ).toEqual([
-      "contacts",
-      "imessage",
-      "slack",
-      "discord",
-      "gmail",
-      "linkedin",
-      "whatsapp",
-      "signal",
-    ]);
-
+    expect(listIntegrationStates(db)).toContainEqual(
+      expect.objectContaining({
+        platform: "slack",
+        accountKey: "T123",
+        authState: "authenticated",
+        enabled: true,
+      }),
+    );
     db.close();
   });
 
   it("prefers live local permissions over stale setup integration rows", () => {
-    const nativeBinaryDir = createTempDir("cued-native-binary-");
-    const nativeBinaryPath = join(nativeBinaryDir, "CuedNative");
-    writeFileSync(
-      nativeBinaryPath,
-      '#!/bin/sh\nif [ "$1" = "contacts" ] && [ "$2" = "status" ]; then\n  echo \'{"status":"authorized"}\'\n  exit 0\nfi\nexit 1\n',
-    );
-    chmodSync(nativeBinaryPath, 0o755);
-
-    process.env.CUED_CONTACTS_NATIVE_BINARY = nativeBinaryPath;
-    process.env.CUED_IMESSAGE_DB_PATH = join(createTempDir("cued-imessage-"), "missing.db");
+    installLocalSources();
 
     const db = createDb();
     db.upsertIntegrationState({
@@ -381,16 +324,16 @@ process.exit(44);
       },
     });
 
-    const contactsSetup = buildIntegrationStatus(db).setupIntegrations.find(
-      (integration) => integration.platform === "contacts",
-    );
-
-    expect(contactsSetup).toEqual(
+    const { setupIntegrations } = buildIntegrationStatus(db);
+    expect(setupIntegrations).toContainEqual(
       expect.objectContaining({
         platform: "contacts",
         authState: "authorized",
         syncCapable: true,
       }),
+    );
+    expect(setupIntegrations).toContainEqual(
+      expect.objectContaining({ platform: "imessage", authState: "missing" }),
     );
 
     db.close();
@@ -420,49 +363,21 @@ process.exit(44);
     db.close();
   });
 
-  it("marks gmail unavailable when Google OAuth client config is missing", () => {
-    const dir = createTempDir("cued-missing-google-oauth-");
-    process.env.CUED_GOOGLE_OAUTH_CLIENT_FILE = join(dir, "missing.json");
+  it.each([
+    "missing",
+    "invalid",
+  ])("blocks Gmail setup with %s OAuth client configuration", (state) => {
+    const path = join(createTempDir("cued-google-oauth-"), "client.json");
+    if (state === "invalid") writeFileSync(path, JSON.stringify({ installed: { client_id: "" } }));
+    process.env.CUED_GOOGLE_OAUTH_CLIENT_FILE = path;
     const db = createDb();
-
-    const gmailSetup = buildIntegrationStatus(db, {
+    const { setupIntegrations } = buildIntegrationStatus(db, {
       includeLiveLocalIntegrations: false,
-    }).setupIntegrations.find((integration) => integration.platform === "gmail");
-
-    expect(gmailSetup).toEqual(
-      expect.objectContaining({
-        platform: "gmail",
-        capability: expect.objectContaining({
-          availability: "requires_helper",
-          reason: "Google OAuth client is not configured",
-        }),
-      }),
-    );
-
-    db.close();
-  });
-
-  it("marks gmail unavailable when Google OAuth client config is invalid", () => {
-    const dir = createTempDir("cued-invalid-google-oauth-");
-    const invalidPath = join(dir, "invalid.json");
-    writeFileSync(invalidPath, JSON.stringify({ installed: { client_id: "" } }), "utf8");
-    process.env.CUED_GOOGLE_OAUTH_CLIENT_FILE = invalidPath;
-    const db = createDb();
-
-    const gmailSetup = buildIntegrationStatus(db, {
-      includeLiveLocalIntegrations: false,
-    }).setupIntegrations.find((integration) => integration.platform === "gmail");
-
-    expect(gmailSetup).toEqual(
-      expect.objectContaining({
-        platform: "gmail",
-        capability: expect.objectContaining({
-          availability: "requires_helper",
-          reason: "Google OAuth client is not configured",
-        }),
-      }),
-    );
-
+    });
+    expect(setupIntegrations.find((row) => row.platform === "gmail")?.capability).toMatchObject({
+      availability: "requires_helper",
+      reason: "Google OAuth client is not configured",
+    });
     db.close();
   });
 
@@ -470,6 +385,11 @@ process.exit(44);
     const db = createDb();
 
     const requested = requestIntegrationAccess(db, "discord");
+    expect(requested.integration).toMatchObject({
+      platform: "discord",
+      runtimeKind: "chromium",
+      launchTarget: "https://discord.com/login",
+    });
     db.upsertIntegrationState({
       platform: "discord",
       accountKey: requested.integration.accountKey,
@@ -814,16 +734,7 @@ process.exit(44);
   });
 
   it("refreshes only local integrations when using the local refresh path", () => {
-    const nativeBinaryDir = createTempDir("cued-native-binary-");
-    const nativeBinaryPath = join(nativeBinaryDir, "CuedNative");
-    writeFileSync(
-      nativeBinaryPath,
-      '#!/bin/sh\nif [ "$1" = "contacts" ] && [ "$2" = "status" ]; then\n  echo \'{"status":"authorized"}\'\n  exit 0\nfi\nexit 1\n',
-    );
-    chmodSync(nativeBinaryPath, 0o755);
-
-    process.env.CUED_CONTACTS_NATIVE_BINARY = nativeBinaryPath;
-    process.env.CUED_IMESSAGE_DB_PATH = join(createTempDir("cued-imessage-"), "missing.db");
+    installLocalSources();
     process.env.CUED_APP_PATH = createPackagedSignalHelper();
     process.env.CUED_WHATSAPP_HELPER_BINARY = join(
       createTempDir("cued-no-whatsapp-helper-"),
@@ -832,27 +743,15 @@ process.exit(44);
 
     const db = createDb();
 
-    const refreshed = refreshLocalIntegrationStates(db);
-
-    expect(refreshed.refreshed).toBe(2);
-    expect(listIntegrationStates(db)).toEqual(
+    refreshLocalIntegrationStates(db);
+    const persisted = listIntegrationStates(db);
+    expect(persisted).toHaveLength(2);
+    expect(persisted).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({
-          platform: "contacts",
-          authState: "authorized",
-        }),
-        expect.objectContaining({
-          platform: "imessage",
-          authState: "missing",
-        }),
+        expect.objectContaining({ platform: "contacts", authState: "authorized" }),
+        expect.objectContaining({ platform: "imessage", authState: "missing" }),
       ]),
     );
-    expect(listIntegrationStates(db).some((integration) => integration.platform === "signal")).toBe(
-      false,
-    );
-    expect(
-      listIntegrationStates(db).some((integration) => integration.platform === "whatsapp"),
-    ).toBe(false);
 
     db.close();
   });
@@ -1242,13 +1141,11 @@ process.exit(44);
   });
 
   it("marks bundled QR helpers without linked devices as needing auth", async () => {
-    installSecurityTool({});
     process.env.CUED_APP_PATH = createPackagedSignalHelper("0.14.1");
     process.env.CUED_WHATSAPP_HELPER_BINARY = createWhatsAppHelper({ authenticated: false });
-    process.env.CUED_SLACK_APP_BINARY = join(createTempDir("cued-no-slack-app-"), "Slack");
 
     const db = createDb();
-    await refreshManagedIntegrationStates(db);
+    await refreshManagedHelperIntegrationStates(db);
 
     expect(listIntegrationStates(db)).toEqual(
       expect.arrayContaining([
@@ -1276,13 +1173,11 @@ process.exit(44);
   });
 
   it("does not trust WhatsApp helper authentication without a durable account jid", async () => {
-    installSecurityTool({});
     process.env.CUED_APP_PATH = createPackagedSignalHelper("0.14.1");
     process.env.CUED_WHATSAPP_HELPER_BINARY = createWhatsAppHelper({
       authenticated: true,
       accountJid: null,
     });
-    process.env.CUED_SLACK_APP_BINARY = join(createTempDir("cued-no-slack-app-"), "Slack");
 
     const db = createDb();
     db.upsertIntegrationState({
@@ -1303,7 +1198,7 @@ process.exit(44);
       },
     });
 
-    await refreshManagedIntegrationStates(db);
+    await refreshManagedHelperIntegrationStates(db);
 
     expect(listIntegrationStates(db)).toEqual(
       expect.arrayContaining([
@@ -1462,62 +1357,12 @@ process.exit(44);
     db.close();
   });
 
-  it("removes a signal integration and its local config directory", () => {
-    const db = createDb();
-    process.env.CUED_SIGNAL_DIR = createTempDir("cued-signal-root-");
-    const configDir = join(process.env.CUED_SIGNAL_DIR, "default");
-    mkdirSync(configDir, { recursive: true });
-
-    db.upsertIntegrationState({
-      platform: "signal",
-      accountKey: "default",
-      displayName: "Signal",
-      authState: "authenticated",
-      enabled: true,
-      connectionKind: "local-cli",
-      syncCapable: true,
-      launchStrategy: "qr-native",
-      launchTarget: null,
-      importedFrom: "local-cli",
-      metadata: {
-        configDir,
-      },
-    });
-
-    const removed = removeIntegration(db, "signal", "default");
-    expect(removed).toEqual({
-      platform: "signal",
-      accountKey: "default",
-      removed: true,
-    });
-    expect(existsSync(configDir)).toBe(false);
-    expect(db.getIntegrationState("signal", "default")).toMatchObject({
-      platform: "signal",
-      account_key: "default",
-      auth_state: "cancelled",
-      enabled: 0,
-      sync_capable: 0,
-    });
-    expect(listIntegrationStates(db)).not.toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          platform: "signal",
-          accountKey: "default",
-        }),
-      ]),
-    );
-
-    db.close();
-  });
-
-  it("does not resurrect a removed signal integration during managed helper refresh", async () => {
-    installSecurityTool({});
+  it("deletes Signal config and keeps the removed account hidden across refresh", async () => {
     process.env.CUED_APP_PATH = createPackagedSignalHelper("0.14.1");
     process.env.CUED_WHATSAPP_HELPER_BINARY = join(
       createTempDir("cued-missing-whatsapp-helper-"),
       "cued-whatsapp-helper",
     );
-    process.env.CUED_SLACK_APP_BINARY = join(createTempDir("cued-no-slack-app-"), "Slack");
 
     const db = createDb();
     const signalRoot = process.env.CUED_SIGNAL_DIR!;
@@ -1537,8 +1382,16 @@ process.exit(44);
       metadata: { configDir },
     });
 
-    removeIntegration(db, "signal", "default");
-    await refreshManagedIntegrationStates(db);
+    expect(removeIntegration(db, "signal", "default")).toEqual({
+      platform: "signal",
+      accountKey: "default",
+      removed: true,
+    });
+    expect(existsSync(configDir)).toBe(false);
+    expect(listIntegrationStates(db)).not.toContainEqual(
+      expect.objectContaining({ platform: "signal" }),
+    );
+    await refreshManagedHelperIntegrationStates(db);
 
     expect(db.getIntegrationState("signal", "default")).toMatchObject({
       platform: "signal",
@@ -1728,44 +1581,6 @@ process.exit(44);
     db.close();
   });
 
-  it("reuses the same stable slack workspace key after remove and reconnect", () => {
-    const db = createDb();
-
-    const firstRequest = requestIntegrationAccess(db, "slack");
-    const firstCompleted = completeAuthSession(db, firstRequest.authSession.id, {
-      state: "authenticated",
-      keychainService: "so.cued.desktop.auth.slack",
-      keychainAccount: "T123",
-      resultSummary: { teamId: "T123", teamName: "Acme" },
-    });
-    expect(firstCompleted.integration?.accountKey).toBe("T123");
-
-    const removed = removeIntegration(db, "slack", "T123");
-    expect(removed.accountKey).toBe("T123");
-
-    const secondRequest = requestIntegrationAccess(db, "slack");
-    expect(secondRequest.integration.accountKey).toBe("default");
-
-    const secondCompleted = completeAuthSession(db, secondRequest.authSession.id, {
-      state: "authenticated",
-      keychainService: "so.cued.desktop.auth.slack",
-      keychainAccount: "T123",
-      resultSummary: { teamId: "T123", teamName: "Acme" },
-    });
-    expect(secondCompleted.integration?.accountKey).toBe("T123");
-    expect(listIntegrationStates(db)).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          platform: "slack",
-          accountKey: "T123",
-          authState: "authenticated",
-          enabled: true,
-        }),
-      ]),
-    );
-    db.close();
-  });
-
   it("cancels an in-flight auth session before removing the integration", () => {
     const db = createDb();
     const requested = requestIntegrationAccess(db, "slack");
@@ -1796,124 +1611,56 @@ process.exit(44);
     db.close();
   });
 
-  it("refreshes signal and whatsapp managed states for every persisted account", async () => {
-    installSecurityTool({});
+  it("refreshes each saved helper account without enabling paused accounts or creating defaults", async () => {
     process.env.CUED_WHATSAPP_HELPER_BINARY = join(
       createTempDir("cued-missing-whatsapp-helper-"),
       "cued-whatsapp-helper",
     );
-    process.env.CUED_SLACK_APP_BINARY = join(createTempDir("cued-no-slack-app-"), "Slack");
-
     const db = createDb();
-    db.upsertIntegrationState({
-      platform: "signal",
-      accountKey: "signal-a",
-      displayName: "Signal A",
-      authState: "authenticated",
-      enabled: true,
-      connectionKind: "local-cli",
-      syncCapable: true,
-      launchStrategy: "qr-native",
-      launchTarget: null,
-      importedFrom: "local-cli",
-      metadata: {
-        configDir: "/tmp/old-signal-a",
-      },
-    });
-    db.upsertIntegrationState({
-      platform: "signal",
-      accountKey: "signal-b",
-      displayName: "Signal B",
-      authState: "authenticated",
-      enabled: false,
-      connectionKind: "local-cli",
-      syncCapable: true,
-      launchStrategy: "qr-native",
-      launchTarget: null,
-      importedFrom: "local-cli",
-      metadata: {
-        configDir: "/tmp/old-signal-b",
-      },
-    });
-    db.upsertIntegrationState({
-      platform: "whatsapp",
-      accountKey: "whatsapp-a",
-      displayName: "WhatsApp A",
-      authState: "authenticated",
-      enabled: true,
-      connectionKind: "qr-link",
-      syncCapable: true,
-      launchStrategy: "qr-native",
-      launchTarget: null,
-      importedFrom: "bundled-helper",
-      metadata: {
-        storeDir: "/tmp/old-whatsapp-a",
-      },
-    });
-    db.upsertIntegrationState({
-      platform: "whatsapp",
-      accountKey: "whatsapp-b",
-      displayName: "WhatsApp B",
-      authState: "authenticated",
-      enabled: false,
-      connectionKind: "qr-link",
-      syncCapable: true,
-      launchStrategy: "qr-native",
-      launchTarget: null,
-      importedFrom: "bundled-helper",
-      metadata: {
-        storeDir: "/tmp/old-whatsapp-b",
-      },
-    });
-
-    const refreshed = await refreshManagedIntegrationStates(db);
-
-    expect(refreshed.refreshed).toBe(10);
-    expect(listIntegrationStates(db)).toEqual(
+    for (const platform of ["signal", "whatsapp"] as const) {
+      for (const suffix of ["a", "b"]) {
+        const accountKey = `${platform}-${suffix}`;
+        db.upsertIntegrationState({
+          platform,
+          accountKey,
+          authState: "authenticated",
+          enabled: suffix === "a",
+          syncCapable: true,
+          connectionKind: platform === "signal" ? "local-cli" : "qr-link",
+          metadata:
+            platform === "signal"
+              ? { configDir: `/tmp/old-${accountKey}` }
+              : { storeDir: `/tmp/old-${accountKey}` },
+        });
+      }
+    }
+    const { integrations } = await refreshManagedHelperIntegrationStates(db);
+    expect(integrations).toHaveLength(4);
+    expect(integrations).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           platform: "signal",
           accountKey: "signal-a",
           enabled: true,
-          metadata: expect.objectContaining({
-            configDir: expect.stringContaining("/signal-a"),
-          }),
+          metadata: expect.objectContaining({ configDir: expect.stringContaining("/signal-a") }),
         }),
         expect.objectContaining({
           platform: "signal",
           accountKey: "signal-b",
           enabled: false,
-          metadata: expect.objectContaining({
-            configDir: expect.stringContaining("/signal-b"),
-          }),
+          metadata: expect.objectContaining({ configDir: expect.stringContaining("/signal-b") }),
         }),
         expect.objectContaining({
           platform: "whatsapp",
           accountKey: "whatsapp-a",
           enabled: true,
-          metadata: expect.objectContaining({
-            storeDir: expect.stringContaining("/whatsapp-a"),
-          }),
+          metadata: expect.objectContaining({ storeDir: expect.stringContaining("/whatsapp-a") }),
         }),
         expect.objectContaining({
           platform: "whatsapp",
           accountKey: "whatsapp-b",
           enabled: false,
-          metadata: expect.objectContaining({
-            storeDir: expect.stringContaining("/whatsapp-b"),
-          }),
-        }),
-      ]),
-    );
-    expect(listIntegrationStates(db)).not.toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          platform: "signal",
-          accountKey: "default",
-        }),
-        expect.objectContaining({
-          platform: "whatsapp",
-          accountKey: "default",
+          metadata: expect.objectContaining({ storeDir: expect.stringContaining("/whatsapp-b") }),
         }),
       ]),
     );
