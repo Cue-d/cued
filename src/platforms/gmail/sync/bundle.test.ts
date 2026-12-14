@@ -59,111 +59,94 @@ describe("Gmail sync bundle", () => {
     });
   });
 
-  it("fetches Gmail history after historical sync completes", async () => {
-    gmailClientMock.listHistory.mockResolvedValue({
-      historyId: "history-2",
-      history: [
-        {
-          messagesAdded: [{ message: { id: "m-new", threadId: "t-1" } }],
-        },
-      ],
-    });
+  it("holds the starting history ID until the incremental page chain finishes", async () => {
+    const message = { id: "m-new", threadId: "t-1" };
+    gmailClientMock.listHistory
+      .mockResolvedValueOnce({
+        historyId: "history-2",
+        history: [{ messagesAdded: [{ message }, { message }] }],
+        nextPageToken: "next",
+      })
+      .mockResolvedValueOnce({ historyId: "history-3" });
     gmailClientMock.getMessage.mockResolvedValue(
-      gmailMessage({
-        id: "m-new",
-        threadId: "t-1",
-        from: "Friend <friend@example.com>",
-      }),
+      gmailMessage({ ...message, from: "friend@example.com" }),
     );
 
-    const bundle = await buildGmailSyncBundle({
-      accountKey: "me@example.com",
+    const first = await buildGmailSyncBundle({
+      pageBudget: 1,
       sourceCursor: {
         phase: "incremental",
         historicalSyncComplete: true,
         historyId: "history-1",
+        lastSyncAt: 100,
       },
     });
+    expect(first.hasMore).toBe(true);
+    expect(first.sourceCursor).toMatchObject({
+      historyId: "history-1",
+      pageToken: "next",
+      lastSyncAt: 100,
+    });
+    expect(first.proofs?.[0]?.resumeCursor).toEqual(first.sourceCursor);
+    expect(first.rawEvents.some((event) => event.entityKind === "message")).toBe(true);
+    expect(gmailClientMock.getMessage).toHaveBeenCalledTimes(1);
 
-    expect(gmailClientMock.listHistory).toHaveBeenCalledWith({
+    const last = await buildGmailSyncBundle({ sourceCursor: first.sourceCursor });
+    expect(last.hasMore).toBe(false);
+    expect(gmailClientMock.listHistory).toHaveBeenLastCalledWith({
       startHistoryId: "history-1",
-      pageToken: null,
+      pageToken: "next",
       maxResults: 50,
     });
-    expect(gmailClientMock.listMessages).not.toHaveBeenCalled();
-    expect(bundle.syncMode).toBe("incremental");
-    expect(bundle.rawEvents.some((event) => event.entityKind === "message")).toBe(true);
-    expect(bundle.sourceCursor).toEqual(
-      expect.objectContaining({
-        historyId: "history-2",
-        phase: "incremental",
-        historicalSyncComplete: true,
-      }),
-    );
+    expect(last.syncMode).toBe("incremental");
+    expect(last.sourceCursor).toMatchObject({
+      historyId: "history-3",
+      pageToken: null,
+      pageCount: 2,
+      lastSyncAt: last.proofs?.[0]?.completedAt,
+    });
   });
 
-  it("marks unfinished historical pages with account pagination continuation", async () => {
-    gmailClientMock.listMessages.mockResolvedValue({
-      messages: [{ id: "m-1", threadId: "t-1" }],
-      nextPageToken: "next-page",
-    });
-    gmailClientMock.getMessage.mockResolvedValue(
-      gmailMessage({
-        id: "m-1",
-        threadId: "t-1",
-        from: "Friend <friend@example.com>",
-      }),
-    );
-
-    const bundle = await buildGmailSyncBundle({
-      accountKey: "me@example.com",
-      pageBudget: 1,
-    });
-
-    expect(bundle.hasMore).toBe(true);
-    expect(bundle.continuation).toEqual({
-      reason: "account_pagination",
-      detail: "Gmail historical message page token remains",
-    });
-    expect(bundle.proofs?.[0]).toEqual(
-      expect.objectContaining({
-        proofKind: "messages",
-        status: "running",
-      }),
-    );
-  });
-
-  it("skips Gmail messages that disappear between listing and fetch", async () => {
-    gmailClientMock.listMessages.mockResolvedValue({
-      messages: [
-        { id: "m-vanished", threadId: "t-1" },
-        { id: "m-1", threadId: "t-1" },
-      ],
-    });
+  it("resumes historical mail and skips only messages that disappeared before fetch", async () => {
+    gmailClientMock.listMessages
+      .mockResolvedValueOnce({
+        messages: [{ id: "m-1" }],
+        nextPageToken: "next",
+      })
+      .mockResolvedValueOnce({ messages: [{ id: "vanished" }, { id: "m-2" }] });
     gmailClientMock.getMessage.mockImplementation(async (id: string) => {
-      if (id === "m-vanished") {
-        throw { status: 404 };
-      }
+      if (id === "vanished") throw { status: 404 };
       return gmailMessage({
         id,
         threadId: "t-1",
-        from: "Friend <friend@example.com>",
+        from: "friend@example.com",
+        internalDate: id === "m-1" ? "200" : "100",
       });
     });
 
-    const bundle = await buildGmailSyncBundle({
-      accountKey: "me@example.com",
+    const first = await buildGmailSyncBundle({ pageBudget: 1 });
+    expect(first.hasMore).toBe(true);
+    expect(first.continuation?.reason).toBe("account_pagination");
+    expect(first.proofs?.[0]).toMatchObject({
+      status: "running",
+      resumeCursor: first.sourceCursor,
     });
 
-    const messageEvents = bundle.rawEvents.filter((event) => event.entityKind === "message");
-    expect(messageEvents).toHaveLength(1);
-    expect(messageEvents[0]?.externalEventId).toBe("m-1");
-    expect(bundle.proofs?.[0]?.stats).toEqual(
-      expect.objectContaining({
-        listedMessageCount: 2,
-        fetchedMessageCount: 1,
-      }),
-    );
+    const last = await buildGmailSyncBundle({ sourceCursor: first.sourceCursor });
+    expect(last.hasMore).toBe(false);
+    expect(gmailClientMock.listMessages).toHaveBeenLastCalledWith({
+      pageToken: "next",
+      maxResults: 50,
+    });
+    expect(last.rawEvents.filter((event) => event.entityKind === "message")).toMatchObject([
+      { externalEventId: "m-2" },
+    ]);
+    expect(last.sourceCursor).toMatchObject({ phase: "incremental", historicalSyncComplete: true });
+    expect(last.proofs?.[0]).toMatchObject({
+      status: "complete",
+      coverage: { oldestMessageInternalDate: 100, newestMessageInternalDate: 200 },
+      stats: { listedMessageCount: 3, fetchedMessageCount: 2, pageCount: 2 },
+    });
   });
 
   it("distinguishes observed drafts and sent mail without assuming unlabeled mail was sent", () => {

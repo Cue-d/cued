@@ -111,194 +111,78 @@ export async function buildGmailSyncBundle(
   const client = GmailClient.fromKeychain(accountKey);
   const profile = await client.getProfile();
   const emailAddress = profile.emailAddress;
-  const hasCompletedHistoricalSync =
-    cursor.historicalSyncComplete === true && cursor.phase === "incremental";
-  if (hasCompletedHistoricalSync) {
-    const startHistoryId = cursor.historyId ?? profile.historyId;
-    if (!startHistoryId) {
-      throw new Error("Gmail incremental sync is missing a start historyId");
-    }
-    let pageToken = cursor.pageToken ?? null;
-    let hasMore = false;
-    let listedMessageCount = cursor.listedMessageCount ?? 0;
-    let fetchedMessageCount = cursor.fetchedMessageCount ?? 0;
-    let pageCount = cursor.pageCount ?? 0;
-    let oldestMessageInternalDate = cursor.oldestMessageInternalDate ?? null;
-    let newestMessageInternalDate = cursor.newestMessageInternalDate ?? null;
-    let latestHistoryId = profile.historyId ?? startHistoryId;
-    const messages: GmailMessage[] = [];
-
-    for (let pageIndex = 0; pageIndex < pageBudget; pageIndex += 1) {
-      const page = await client.listHistory({
-        startHistoryId,
-        pageToken,
-        maxResults: pageSize,
-      });
-      latestHistoryId = page.historyId ?? latestHistoryId;
-      const ids = extractAddedMessageRefs(page);
-      listedMessageCount += ids.length;
-      pageCount += 1;
-      const fetched = await fetchExistingMessages(client, ids, fetchConcurrency);
-      fetchedMessageCount += fetched.length;
-      messages.push(...fetched);
-      const bounds = collectMessageDateBounds(fetched, {
-        oldestMessageInternalDate,
-        newestMessageInternalDate,
-      });
-      oldestMessageInternalDate = bounds.oldestMessageInternalDate;
-      newestMessageInternalDate = bounds.newestMessageInternalDate;
-      pageToken = page.nextPageToken ?? null;
-      hasMore = Boolean(pageToken);
-      if (!hasMore) break;
-    }
-
-    const rawEvents = dedupeRawEvents(
-      buildGmailRawEvents({
-        accountKey,
-        emailAddress,
-        messages,
-        observedAt,
-      }),
-    );
-    const sourceCursor: GmailSourceCursor = {
-      ...cursor,
-      emailAddress,
-      historyId: hasMore ? startHistoryId : latestHistoryId,
-      pageToken,
-      phase: "incremental",
-      historicalSyncComplete: true,
-      listedMessageCount,
-      fetchedMessageCount,
-      pageCount,
-      lastSyncAt: hasMore ? cursor.lastSyncAt : observedAt,
-      oldestMessageInternalDate,
-      newestMessageInternalDate,
-    };
-    return {
-      sourceAccounts: [{ platform: "gmail", accountKey, displayName: emailAddress }],
-      rawEvents,
-      sourceCursor,
-      syncMode: "incremental",
-      hasMore,
-      continuation: hasMore
-        ? {
-            reason: "account_pagination",
-            detail: "Gmail incremental history page token remains",
-          }
-        : undefined,
-      proofs: [
-        {
-          scope: {
-            kind: "account",
-            key: "all_mail_except_spam_trash",
-            displayName: "All Gmail mail except spam and trash",
-            metadata: { emailAddress },
-          },
-          proofKind: "messages",
-          status: hasMore ? "running" : "complete",
-          syncMode: "incremental",
-          observedAt,
-          runStartedAt: cursor.startedAt ?? observedAt,
-          completedAt: hasMore ? null : observedAt,
-          resumeCursor: hasMore ? sourceCursor : null,
-          coverage: {
-            emailAddress,
-            historyId: hasMore ? startHistoryId : latestHistoryId,
-            historicalSyncComplete: true,
-            oldestMessageInternalDate,
-            newestMessageInternalDate,
-          },
-          stats: {
-            listedMessageCount,
-            fetchedMessageCount,
-            rawEventCount: rawEvents.length,
-            pageCount,
-            pageSize,
-            fetchConcurrency,
-            messagesTotal: profile.messagesTotal ?? null,
-            threadsTotal: profile.threadsTotal ?? null,
-          },
-        },
-      ],
-    };
+  const incremental = cursor.historicalSyncComplete === true && cursor.phase === "incremental";
+  const syncMode = incremental ? "incremental" : "full";
+  const startHistoryId = incremental ? (cursor.historyId ?? profile.historyId) : undefined;
+  if (incremental && !startHistoryId) {
+    throw new Error("Gmail incremental sync is missing a start historyId");
   }
 
+  let latestHistoryId = profile.historyId ?? cursor.historyId ?? null;
   let pageToken = cursor.pageToken ?? null;
   let hasMore = false;
   let listedMessageCount = cursor.listedMessageCount ?? 0;
-  let fetchedMessageCount = cursor.fetchedMessageCount ?? 0;
   let pageCount = cursor.pageCount ?? 0;
-  let oldestMessageInternalDate = cursor.oldestMessageInternalDate ?? null;
-  let newestMessageInternalDate = cursor.newestMessageInternalDate ?? null;
   const messages: GmailMessage[] = [];
 
   for (let pageIndex = 0; pageIndex < pageBudget; pageIndex += 1) {
-    const page = await client.listMessages({ pageToken, maxResults: pageSize });
-    const ids = page.messages ?? [];
-    listedMessageCount += ids.length;
+    const options = { pageToken, maxResults: pageSize };
+    let refs: GmailHistoryMessageRef[];
+    if (startHistoryId) {
+      const page = await client.listHistory({ ...options, startHistoryId });
+      latestHistoryId = page.historyId ?? latestHistoryId;
+      refs = extractAddedMessageRefs(page);
+      pageToken = page.nextPageToken ?? null;
+    } else {
+      const page = await client.listMessages(options);
+      refs = page.messages ?? [];
+      pageToken = page.nextPageToken ?? null;
+    }
+
+    listedMessageCount += refs.length;
     pageCount += 1;
-    const fetched = await fetchExistingMessages(client, ids, fetchConcurrency);
-    fetchedMessageCount += fetched.length;
-    messages.push(...fetched);
-    const bounds = collectMessageDateBounds(fetched, {
-      oldestMessageInternalDate,
-      newestMessageInternalDate,
-    });
-    oldestMessageInternalDate = bounds.oldestMessageInternalDate;
-    newestMessageInternalDate = bounds.newestMessageInternalDate;
-    pageToken = page.nextPageToken ?? null;
+    messages.push(...(await fetchExistingMessages(client, refs, fetchConcurrency)));
     hasMore = Boolean(pageToken);
     if (!hasMore) break;
   }
 
   const rawEvents = dedupeRawEvents(
-    buildGmailRawEvents({
-      accountKey,
-      emailAddress,
-      messages,
-      observedAt,
-    }),
+    buildGmailRawEvents({ accountKey, emailAddress, messages, observedAt }),
   );
-  const historicalSyncComplete = !hasMore;
-  const sourceCursor: GmailSourceCursor | null = hasMore
-    ? {
-        emailAddress,
-        historyId: profile.historyId ?? cursor.historyId ?? null,
-        pageToken,
-        phase: "historical",
-        historicalSyncComplete: false,
-        listedMessageCount,
-        fetchedMessageCount,
-        pageCount,
-        startedAt,
-        oldestMessageInternalDate,
-        newestMessageInternalDate,
-      }
-    : {
-        emailAddress,
-        historyId: profile.historyId ?? cursor.historyId ?? null,
-        pageToken: null,
-        phase: "incremental",
-        historicalSyncComplete: true,
-        listedMessageCount,
-        fetchedMessageCount,
-        pageCount,
-        startedAt,
-        lastSyncAt: observedAt,
-        oldestMessageInternalDate,
-        newestMessageInternalDate,
-      };
+  const fetchedMessageCount = (cursor.fetchedMessageCount ?? 0) + messages.length;
+  const bounds = collectMessageDateBounds(messages, {
+    oldestMessageInternalDate: cursor.oldestMessageInternalDate ?? null,
+    newestMessageInternalDate: cursor.newestMessageInternalDate ?? null,
+  });
+  // Gmail history page tokens must be paired with the original history ID.
+  const historyId = incremental && hasMore ? startHistoryId : latestHistoryId;
+  const historicalSyncComplete = incremental || !hasMore;
+  const sourceCursor: GmailSourceCursor = {
+    ...(incremental ? cursor : { startedAt }),
+    emailAddress,
+    historyId,
+    pageToken: incremental || hasMore ? pageToken : null,
+    phase: historicalSyncComplete ? "incremental" : "historical",
+    historicalSyncComplete,
+    listedMessageCount,
+    fetchedMessageCount,
+    pageCount,
+    ...bounds,
+  };
+  if (!hasMore) sourceCursor.lastSyncAt = observedAt;
 
   return {
     sourceAccounts: [{ platform: "gmail", accountKey, displayName: emailAddress }],
     rawEvents,
     sourceCursor,
-    syncMode: historicalSyncComplete ? "full" : "full",
+    syncMode,
     hasMore,
     continuation: hasMore
       ? {
           reason: "account_pagination",
-          detail: "Gmail historical message page token remains",
+          detail: incremental
+            ? "Gmail incremental history page token remains"
+            : "Gmail historical message page token remains",
         }
       : undefined,
     proofs: [
@@ -310,18 +194,17 @@ export async function buildGmailSyncBundle(
           metadata: { emailAddress },
         },
         proofKind: "messages",
-        status: historicalSyncComplete ? "complete" : "running",
-        syncMode: "full",
+        status: hasMore ? "running" : "complete",
+        syncMode,
         observedAt,
         runStartedAt: startedAt,
-        completedAt: historicalSyncComplete ? observedAt : null,
+        completedAt: hasMore ? null : observedAt,
         resumeCursor: hasMore ? sourceCursor : null,
         coverage: {
           emailAddress,
-          historyId: profile.historyId ?? null,
+          historyId: incremental ? historyId : (profile.historyId ?? null),
           historicalSyncComplete,
-          oldestMessageInternalDate,
-          newestMessageInternalDate,
+          ...bounds,
         },
         stats: {
           listedMessageCount,
