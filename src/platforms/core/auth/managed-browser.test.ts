@@ -144,12 +144,12 @@ describe("chromium-runtime.json", () => {
       playwrightRevision: chromium?.revision,
       browserVersion: chromium?.browserVersion,
     });
-    for (const [arch, file] of [
-      ["arm64", "chromium-mac-arm64.zip"],
-      ["x64", "chromium-mac.zip"],
-    ] as const) {
+    for (const arch of ["arm64", "x64"] as const) {
       expect(pinned?.[arch].url).toBe(
-        `https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium/${chromium?.revision}/${file}`,
+        `https://cdn.playwright.dev/builds/cft/${chromium?.browserVersion}/mac-${arch}/chrome-mac-${arch}.zip`,
+      );
+      expect(pinned?.[arch].executable).toBe(
+        `chrome-mac-${arch}/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing`,
       );
       expect(pinned?.[arch].sha256).toMatch(/^[0-9a-f]{64}$/);
     }
