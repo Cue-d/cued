@@ -22,13 +22,22 @@ export const DEFAULT_IMESSAGE_BATCH_LIMIT = 10_000;
 const IMESSAGE_NATIVE_HELPER_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 type IMessageSourceCursor = {
-  rowId?: number;
-  callPk?: number;
-  mutationRowId?: number;
+  rowId: number;
+  callPk: number;
+  mutationRowId: number;
+  mutationDigest?: string;
 };
 
 function dedupeKey(seed: string): string {
   return createHash("sha256").update(seed).digest("hex");
+}
+
+function digestSweep(contacts: SyncBundle["rawEvents"], mutations: SyncBundle["rawEvents"]) {
+  if (!mutations.length) return undefined;
+  const hash = createHash("sha256");
+  for (const event of contacts) hash.update(event.dedupeKey);
+  for (const event of mutations) hash.update(event.dedupeKey);
+  return hash.digest("hex");
 }
 
 function guessHandleType(identifier: string): string {
@@ -40,7 +49,7 @@ function guessHandleType(identifier: string): string {
 function resolveIMessageSourceCursor(options?: {
   lastRowId?: number;
   sourceCursor?: unknown;
-}): Required<IMessageSourceCursor> {
+}): IMessageSourceCursor {
   const sourceCursor =
     options?.sourceCursor && typeof options.sourceCursor === "object"
       ? (options.sourceCursor as Record<string, unknown>)
@@ -49,6 +58,8 @@ function resolveIMessageSourceCursor(options?: {
     rowId: typeof sourceCursor?.rowId === "number" ? sourceCursor.rowId : (options?.lastRowId ?? 0),
     callPk: typeof sourceCursor?.callPk === "number" ? sourceCursor.callPk : 0,
     mutationRowId: typeof sourceCursor?.mutationRowId === "number" ? sourceCursor.mutationRowId : 0,
+    mutationDigest:
+      typeof sourceCursor?.mutationDigest === "string" ? sourceCursor.mutationDigest : undefined,
   };
 }
 
@@ -212,13 +223,15 @@ export function buildIMessageSyncBundle(options?: {
     { platform: "imessage", accountKey: "local", displayName: "Messages" },
   ];
 
-  const rawEvents: SyncBundle["rawEvents"] = [];
+  const contacts: SyncBundle["rawEvents"] = [];
+  const arrivals: SyncBundle["rawEvents"] = [];
+  const mutations: SyncBundle["rawEvents"] = [];
   const observedContactSourceKeys = new Set<string>();
   const observedConversationSourceKeys = new Set<string>();
 
   for (const handle of batch.handles) {
     observedContactSourceKeys.add(`imessage:${handle.identifier}`);
-    rawEvents.push({
+    contacts.push({
       id: randomUUID(),
       platform: "imessage",
       accountKey: "local",
@@ -262,7 +275,7 @@ export function buildIMessageSyncBundle(options?: {
       continue;
     }
     observedConversationSourceKeys.add(String(chat.id));
-    rawEvents.push({
+    arrivals.push({
       id: randomUUID(),
       platform: "imessage",
       accountKey: "local",
@@ -285,7 +298,8 @@ export function buildIMessageSyncBundle(options?: {
   }
 
   for (const message of batch.messages) {
-    rawEvents.push({
+    const events = message.id > cursor.rowId ? arrivals : mutations;
+    events.push({
       id: randomUUID(),
       platform: "imessage",
       accountKey: "local",
@@ -337,7 +351,7 @@ export function buildIMessageSyncBundle(options?: {
     });
 
     for (const reaction of message.reactions) {
-      rawEvents.push({
+      events.push({
         id: randomUUID(),
         platform: "imessage",
         accountKey: "local",
@@ -362,6 +376,15 @@ export function buildIMessageSyncBundle(options?: {
       });
     }
   }
+
+  // Still scan for late edits and unsends. The checkpoint is saved only after ingestion,
+  // so an identical sequence of fixed-width dedupe keys is already in SQLite. Include
+  // contacts and reactions in the comparison and always forward new messages and calls.
+  const mutationDigest = digestSweep(contacts, mutations);
+  const rawEvents =
+    mutationDigest && mutationDigest === cursor.mutationDigest
+      ? arrivals
+      : contacts.concat(arrivals, mutations);
 
   for (const call of effectiveCallBatch.calls) {
     const displayName = buildCallConversationLabel(call);
@@ -462,6 +485,7 @@ export function buildIMessageSyncBundle(options?: {
       rowId: batch.cursor,
       callPk: effectiveCallBatch.cursor,
       mutationRowId: batch.mutationCursor ?? 0,
+      ...(mutationDigest && { mutationDigest }),
     },
     syncMode: (cursor.rowId > 0 || cursor.callPk > 0) && !hasMore ? "incremental" : "full",
     hasMore,
