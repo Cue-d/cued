@@ -1,9 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  buildAdapterInvocationEnv,
-  readAdapterInvocationEnv,
-  selectAdapterInvocationProofs,
-} from "../../core/invocation.js";
+import { buildAdapterInvocationEnv, readAdapterInvocationEnv } from "../../core/invocation.js";
 import type { Conversation, Message, MessagesResult } from "../api/index.js";
 import { LinkedInRequestError } from "../api/request.js";
 import { buildLinkedInSyncBundle } from "./bundle.js";
@@ -50,26 +46,22 @@ function fixture(...names: string[]) {
 }
 
 function resume(bundle: Awaited<ReturnType<typeof buildLinkedInSyncBundle>>) {
-  const proofs = selectAdapterInvocationProofs({
-    platform: "linkedin",
-    sourceCursor: bundle.sourceCursor,
-    proofs: (bundle.proofs ?? []).map((proof) => ({
-      scope_kind: proof.scope.kind,
-      scope_key: proof.scope.key,
-      proof_kind: proof.proofKind,
-      status: proof.status,
-      resume_cursor_json: JSON.stringify(proof.resumeCursor),
-      coverage_json: null,
-      stats_json: null,
-      last_observed_at: proof.observedAt,
-    })),
-  });
+  const proofs = (bundle.proofs ?? []).map((proof) => ({
+    scope_kind: proof.scope.kind,
+    scope_key: proof.scope.key,
+    proof_kind: proof.proofKind,
+    status: proof.status,
+    resume_cursor_json: JSON.stringify(proof.resumeCursor),
+    coverage_json: null,
+    stats_json: null,
+    last_observed_at: proof.observedAt,
+  }));
   return readAdapterInvocationEnv(
     "linkedin",
     buildAdapterInvocationEnv({
       platform: "linkedin",
       checkpointSourceCursorJson: JSON.stringify(bundle.sourceCursor),
-      proofs,
+      readProofs: (filter) => proofs.filter((proof) => proof.status === filter?.status),
     }),
   );
 }

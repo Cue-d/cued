@@ -1,8 +1,9 @@
+import type { SyncProofFilter } from "../../core/types/provider.js";
 import { safeParseJsonRecord } from "../../db/codecs.js";
 import { normalizeConversationUrn } from "../linkedin/sync/events.js";
 import type { AdapterPlatform } from "./types.js";
 
-export type AdapterInvocationProofRow = {
+type AdapterInvocationProofRow = {
   scope_kind: string;
   scope_key: string;
   proof_kind: string;
@@ -13,10 +14,12 @@ export type AdapterInvocationProofRow = {
   last_observed_at: number;
 };
 
+type ReadProofs = (filter?: SyncProofFilter) => AdapterInvocationProofRow[];
+
 export function buildAdapterInvocationEnv(input: {
   platform: AdapterPlatform;
   checkpointSourceCursorJson?: string | null;
-  proofs?: AdapterInvocationProofRow[];
+  readProofs: ReadProofs;
 }): Record<string, string> {
   const env: Record<string, string> = {};
   const platformEnvPrefix = `CUED_${input.platform.toUpperCase()}_`;
@@ -29,8 +32,13 @@ export function buildAdapterInvocationEnv(input: {
     env.CUED_SYNC_SOURCE_CURSOR = input.checkpointSourceCursorJson;
     env[`${platformEnvPrefix}SOURCE_CURSOR`] = input.checkpointSourceCursorJson;
   }
-  if (input.proofs && input.proofs.length > 0) {
-    const proofsJson = JSON.stringify(input.proofs.map(serializeInvocationProof));
+  const proofs = selectAdapterInvocationProofs(
+    input.platform,
+    sourceCursor?.scan,
+    input.readProofs,
+  );
+  if (proofs.length > 0) {
+    const proofsJson = JSON.stringify(proofs.map(serializeInvocationProof));
     env.CUED_SYNC_PROOFS = proofsJson;
     if (input.platform === "discord") {
       env.CUED_DISCORD_SYNC_PROOFS = proofsJson;
@@ -58,64 +66,53 @@ export function buildAdapterInvocationEnv(input: {
   return env;
 }
 
-export function selectAdapterInvocationProofs(input: {
-  platform: AdapterPlatform;
-  proofs: AdapterInvocationProofRow[];
-  sourceCursor?: unknown;
-}): AdapterInvocationProofRow[] {
-  if (input.platform === "slack") {
-    const activeConversationId = getStringPath(input.sourceCursor, [
-      "scan",
-      "activeConversationId",
-    ]);
-    if (!activeConversationId) {
+function selectAdapterInvocationProofs(
+  platform: AdapterPlatform,
+  scan: unknown,
+  readProofs: ReadProofs,
+): AdapterInvocationProofRow[] {
+  if (platform === "slack") {
+    const activeConversationId = readField(scan, "activeConversationId");
+    if (typeof activeConversationId !== "string" || !activeConversationId) {
       return [];
     }
-    return input.proofs.filter(
-      (proof) =>
-        proof.scope_kind === "conversation" &&
-        proof.scope_key === activeConversationId &&
-        (proof.proof_kind === "messages" || proof.proof_kind === "replies"),
+    // Resuming replies also needs the completed messages proof for this conversation.
+    return readProofs({ scope: { kind: "conversation", key: activeConversationId } }).filter(
+      (proof) => proof.proof_kind === "messages" || proof.proof_kind === "replies",
     );
   }
 
-  if (input.platform === "linkedin") {
-    const scan = getPath(input.sourceCursor, ["scan"]);
-    const conversations = [getPath(scan, ["activeConversation"])];
+  if (platform === "linkedin") {
+    const conversations = [readField(scan, "activeConversation")];
     // Incremental scans fetch threads concurrently. Every unfinished thread has a cursor.
-    const pending = getPath(scan, ["pendingConversations"]);
-    if (getPath(scan, ["mode"]) === "incremental" && Array.isArray(pending)) {
+    const pending = readField(scan, "pendingConversations");
+    if (readField(scan, "mode") === "incremental" && Array.isArray(pending)) {
       conversations.push(...pending);
     }
     const scopeKeys = new Set<string>();
     for (const conversation of conversations) {
-      const urn = getStringPath(conversation, ["entityURN"]);
-      if (urn) scopeKeys.add(normalizeConversationUrn(urn));
+      const urn = readField(conversation, "entityURN");
+      if (typeof urn === "string" && urn) scopeKeys.add(normalizeConversationUrn(urn));
     }
-    return input.proofs.filter((proof) => {
-      if (
-        proof.scope_kind === "account" &&
-        proof.proof_kind === "discovery" &&
-        proof.status === "running"
-      ) {
+    return readProofs({ status: "running" }).filter((proof) => {
+      if (proof.scope_kind === "account" && proof.proof_kind === "discovery") {
         return true;
       }
       return (
         proof.scope_kind === "conversation" &&
         proof.proof_kind === "messages" &&
-        proof.status === "running" &&
         scopeKeys.has(proof.scope_key)
       );
     });
   }
 
-  if (input.platform === "discord") {
-    return input.proofs.filter(
+  if (platform === "discord") {
+    return readProofs().filter(
       (proof) => proof.proof_kind === "latest_messages" || proof.proof_kind === "messages",
     );
   }
 
-  return input.proofs.filter((proof) => proof.status === "running");
+  return readProofs({ status: "running" });
 }
 
 export function readAdapterInvocationEnv(
@@ -153,18 +150,6 @@ function parseOptionalJsonEnv(value: string | undefined): unknown {
   return value ? JSON.parse(value) : undefined;
 }
 
-function getPath(value: unknown, path: string[]): unknown {
-  let cursor = value;
-  for (const segment of path) {
-    if (!cursor || typeof cursor !== "object") {
-      return null;
-    }
-    cursor = (cursor as Record<string, unknown>)[segment];
-  }
-  return cursor;
-}
-
-function getStringPath(value: unknown, path: string[]): string | null {
-  const cursor = getPath(value, path);
-  return typeof cursor === "string" && cursor.length > 0 ? cursor : null;
+function readField(value: unknown, key: string): unknown {
+  return value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
 }

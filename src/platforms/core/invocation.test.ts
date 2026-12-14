@@ -1,14 +1,11 @@
-import { describe, expect, it } from "vitest";
-import {
-  buildAdapterInvocationEnv,
-  readAdapterInvocationEnv,
-  selectAdapterInvocationProofs,
-} from "./invocation.js";
+import { describe, expect, it, vi } from "vitest";
+import { buildAdapterInvocationEnv, readAdapterInvocationEnv } from "./invocation.js";
 
 describe("adapter invocation env", () => {
   it("preserves legacy cursor env vars while adding generic cursor env", () => {
     const env = buildAdapterInvocationEnv({
       platform: "linkedin",
+      readProofs: () => [],
       checkpointSourceCursorJson: JSON.stringify({
         lastSyncAt: 123,
         syncToken: "sync-token",
@@ -32,7 +29,7 @@ describe("adapter invocation env", () => {
   it("serializes proof rows for generic and Discord legacy proof env", () => {
     const env = buildAdapterInvocationEnv({
       platform: "discord",
-      proofs: [
+      readProofs: () => [
         {
           scope_kind: "conversation",
           scope_key: "dm-1",
@@ -74,25 +71,26 @@ describe("adapter invocation env", () => {
     });
   });
 
-  it("bounds Slack invocation proofs to the active conversation", () => {
-    const proofs = [
+  it("skips Slack proof reads except when resuming a specific conversation", () => {
+    const readProofs = vi.fn(() => [
       proofRow("conversation", "C1", "messages", "complete"),
       proofRow("conversation", "C1", "replies", "running"),
-      proofRow("conversation", "C2", "messages", "running"),
-      proofRow("account", "workspace", "messages", "running"),
-    ];
+      proofRow("conversation", "C1", "participants", "complete"),
+    ]);
+    const platform = "slack";
+    expect(buildAdapterInvocationEnv({ platform, readProofs }).CUED_SYNC_PROOFS).toBeUndefined();
+    expect(readProofs).not.toHaveBeenCalled();
 
-    expect(
-      selectAdapterInvocationProofs({
-        platform: "slack",
-        proofs,
-        sourceCursor: {
-          scan: {
-            activeConversationId: "C1",
-          },
-        },
-      }),
-    ).toEqual([proofs[0], proofs[1]]);
+    const env = buildAdapterInvocationEnv({
+      platform,
+      readProofs,
+      checkpointSourceCursorJson: JSON.stringify({ scan: { activeConversationId: "C1" } }),
+    });
+    expect(readProofs).toHaveBeenCalledWith({ scope: { kind: "conversation", key: "C1" } });
+    expect(readAdapterInvocationEnv(platform, env).syncProofs).toMatchObject([
+      { proofKind: "messages", status: "complete" },
+      { proofKind: "replies", status: "running" },
+    ]);
   });
 
   it("bounds LinkedIn invocation proofs to active account and message resume state", () => {
@@ -103,32 +101,32 @@ describe("adapter invocation env", () => {
       proofRow("conversation", "urn:li:fs_conversation:CONV_LONG", "discovery", "complete"),
     ];
 
-    expect(
-      selectAdapterInvocationProofs({
+    const readProofs = vi.fn(() => proofs);
+    const activeConversation = { entityURN: "urn:li:fsd_conversation:CONV_LONG" };
+    const resume = (scan: object) => {
+      const env = buildAdapterInvocationEnv({
         platform: "linkedin",
-        proofs,
-        sourceCursor: {
-          scan: {
-            activeConversation: {
-              entityURN: "urn:li:fsd_conversation:CONV_LONG",
-            },
-          },
-        },
-      }),
-    ).toEqual([proofs[0], proofs[1]]);
+        readProofs,
+        checkpointSourceCursorJson: JSON.stringify({ scan }),
+      });
+      return readAdapterInvocationEnv("linkedin", env).syncProofs;
+    };
+    expect(resume({ activeConversation })).toMatchObject([
+      { scopeKey: "default" },
+      { scopeKey: "urn:li:fs_conversation:CONV_LONG" },
+    ]);
+    expect(readProofs).toHaveBeenCalledWith({ status: "running" });
     expect(
-      selectAdapterInvocationProofs({
-        platform: "linkedin",
-        proofs,
-        sourceCursor: {
-          scan: {
-            mode: "incremental",
-            activeConversation: { entityURN: "urn:li:fsd_conversation:CONV_LONG" },
-            pendingConversations: [{ entityURN: "urn:li:msg_conversation:OTHER" }],
-          },
-        },
+      resume({
+        mode: "incremental",
+        activeConversation,
+        pendingConversations: [{ entityURN: "urn:li:msg_conversation:OTHER" }],
       }),
-    ).toEqual([proofs[0], proofs[1], proofs[2]]);
+    ).toMatchObject([
+      { scopeKey: "default" },
+      { scopeKey: "urn:li:fs_conversation:CONV_LONG" },
+      { scopeKey: "urn:li:fs_conversation:OTHER" },
+    ]);
   });
 });
 

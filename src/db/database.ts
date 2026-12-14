@@ -15,6 +15,7 @@ import type {
   ProviderRawEventInput,
   RawEventEntityKind,
   SyncMode,
+  SyncProofFilter,
   SyncProofInput,
   SyncRunStatus,
   SyncRunType,
@@ -1094,7 +1095,11 @@ export class CuedDatabase {
       .all() as SyncScopeRow[];
   }
 
-  listSyncProofs(platform: Platform, accountKey: string): SyncProofRow[] {
+  listSyncProofs(
+    platform: Platform,
+    accountKey: string,
+    filter: SyncProofFilter = {},
+  ): SyncProofRow[] {
     return this.db
       .select({
         id: syncProofs.id,
@@ -1122,7 +1127,18 @@ export class CuedDatabase {
       })
       .from(syncProofs)
       .innerJoin(syncScopes, eq(syncProofs.scopeId, syncScopes.id))
-      .where(and(eq(syncProofs.platform, platform), eq(syncProofs.accountKey, accountKey)))
+      .where(
+        and(
+          eq(syncProofs.platform, platform),
+          eq(syncProofs.accountKey, accountKey),
+          filter.scope &&
+            eq(
+              syncProofs.scopeId,
+              buildSyncScopeId(platform, accountKey, filter.scope.kind, filter.scope.key),
+            ),
+          filter.status && eq(syncProofs.status, filter.status),
+        ),
+      )
       .orderBy(asc(syncScopes.scopeKind), asc(syncScopes.scopeKey), asc(syncProofs.proofKind))
       .all() as SyncProofRow[];
   }

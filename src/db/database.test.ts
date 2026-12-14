@@ -776,7 +776,11 @@ describe("CuedDatabase", () => {
         scope_key: "c:d",
       }),
     ]);
-    expect(db.listSyncProofs("slack", "a:b")).toEqual([
+    expect(db.listSyncProofs("slack", "a", { status: "running" })).toEqual([]);
+    expect(db.listSyncProofs("slack", "a", { scope: { kind: "conversation", key: "d" } })).toEqual(
+      [],
+    );
+    expect(db.listSyncProofs("slack", "a:b", { status: "running" })).toEqual([
       expect.objectContaining({
         account_key: "a:b",
         scope_kind: "conversation",
@@ -784,7 +788,9 @@ describe("CuedDatabase", () => {
         status: "running",
       }),
     ]);
-    expect(db.listSyncProofs("slack", "a")).toEqual([
+    expect(
+      db.listSyncProofs("slack", "a", { scope: { kind: "conversation", key: "c:d" } }),
+    ).toEqual([
       expect.objectContaining({
         account_key: "a",
         scope_kind: "conversation",

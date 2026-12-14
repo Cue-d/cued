@@ -44,10 +44,7 @@ import {
 import { SqlReader } from "../../db/sql-reader.js";
 import { isSqliteBusyError } from "../../db/sqlite-errors.js";
 import { scheduleLegacyBrowserProfileCleanup } from "../../platforms/core/auth/legacy-browser-profiles.js";
-import {
-  buildAdapterInvocationEnv,
-  selectAdapterInvocationProofs,
-} from "../../platforms/core/invocation.js";
+import { buildAdapterInvocationEnv } from "../../platforms/core/invocation.js";
 import { isAdapterPlatform } from "../../platforms/core/registry.js";
 import { runAdapter } from "../../platforms/core/runner.js";
 import { refreshLocalIntegrationStates } from "../../platforms/core/state/local-refresh.js";
@@ -1014,14 +1011,7 @@ export async function runDaemon(): Promise<void> {
         const envOverrides = buildAdapterInvocationEnv({
           platform,
           checkpointSourceCursorJson: checkpoint?.source_cursor_json,
-          proofs: selectAdapterInvocationProofs({
-            platform,
-            proofs: db.listSyncProofs(platform, accountKey),
-            sourceCursor: safeParseJsonRecord(
-              checkpoint?.source_cursor_json,
-              "sync_checkpoints.source_cursor_json",
-            ),
-          }),
+          readProofs: (filter) => db.listSyncProofs(platform, accountKey, filter),
         });
         if (platform === "whatsapp") envOverrides.CUED_WHATSAPP_SYNC_SOURCE = "desktop_db";
 
