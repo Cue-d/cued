@@ -1,13 +1,14 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildContactsSyncBundle, resolveContactsLoader } from "./sync.js";
 
 describe("contacts worker loader resolution", () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) {
@@ -64,6 +65,50 @@ describe("contacts worker loader resolution", () => {
   it("falls back to JXA when no file input or native binary exists", () => {
     const repoRoot = createRepoRoot();
     expect(resolveContactsLoader({}, repoRoot)).toEqual({ kind: "jxa" });
+  });
+
+  it("skips the dump only for a matching authorized Contacts history token", () => {
+    const helper = join(createRepoRoot(), "contacts");
+    writeFileSync(
+      helper,
+      `#!/bin/sh
+case "$2" in
+  status) test "$3" = "--history-token" && cat "$0.status" ;;
+  dump) cat "$0.dump" ;;
+  *) exit 1 ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("CUED_CONTACTS_JSON_PATH", undefined);
+    vi.stubEnv("CUED_CONTACTS_NATIVE_BINARY", helper);
+    const status = (historyToken?: string) =>
+      writeFileSync(helper + ".status", JSON.stringify({ status: "authorized", historyToken }));
+    const dump = (company: string) =>
+      writeFileSync(
+        helper + ".dump",
+        JSON.stringify([{ sourceId: "1", displayName: "Ava", company }]),
+      );
+
+    status("first");
+    dump("Original");
+    const initial = buildContactsSyncBundle({ snapshotAt: 42 });
+    rmSync(helper + ".dump");
+    expect(buildContactsSyncBundle(initial.sourceCursor)).toMatchObject({
+      syncMode: "incremental",
+      rawEvents: [],
+      sourceCursor: initial.sourceCursor,
+    });
+    status("second");
+    dump("Updated");
+    const changed = buildContactsSyncBundle(initial.sourceCursor);
+    expect(changed.rawEvents[0]?.payload).toMatchObject({ fields: { company: "Updated" } });
+    expect(buildContactsSyncBundle(changed.sourceCursor).rawEvents).toEqual([]);
+
+    status();
+    expect(buildContactsSyncBundle(changed.sourceCursor).rawEvents).toHaveLength(1);
+    writeFileSync(helper + ".status", '{"status":"denied","historyToken":"second"}');
+    expect(() => buildContactsSyncBundle(changed.sourceCursor)).toThrow("permission is denied");
   });
 
   it("accepts the cached contacts wrapper shape", () => {

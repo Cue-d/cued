@@ -1,3 +1,4 @@
+import { readAdapterInvocationEnv } from "../core/invocation.js";
 import type { AdapterWorkerOutput } from "../core/sync.js";
 import { buildContactsSyncBundle } from "./sync.js";
 
@@ -5,7 +6,7 @@ function main(): void {
   try {
     const output: AdapterWorkerOutput = {
       ok: true,
-      bundle: buildContactsSyncBundle(),
+      bundle: buildContactsSyncBundle(readAdapterInvocationEnv("contacts").sourceCursor),
     };
     process.stdout.write(JSON.stringify(output));
   } catch (error) {
