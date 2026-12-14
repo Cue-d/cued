@@ -497,6 +497,10 @@ describe("CuedDatabase", () => {
       INSERT INTO messages (id, platform, account_key, platform_message_id, conversation_id, sent_at, created_at, updated_at)
       VALUES ('x', 'slack', 'a', 'x', 'gone', 1, 1, 1), ('y', 'slack', 'a', 'y', 'gone', 1, 1, 1);
       PRAGMA foreign_keys = ON;
+      INSERT INTO conversations (id, platform, account_key, source_conversation_key, type, created_at, updated_at)
+      VALUES ('chat', 'slack', 'a', 'chat', 'group', 1, 1);
+      INSERT INTO messages (rowid, id, platform, account_key, platform_message_id, conversation_id, sent_at, content, created_at, updated_at)
+      VALUES (9007199254740993, 'live', 'slack', 'a', 'live', 'chat', 1, 'current', 1, 1);
       INSERT INTO messages_fts (rowid, message_id, content) SELECT rowid, id, 'obsolete' FROM messages;
       INSERT INTO message_fts_conversation_queue (conversation_id, reason, queued_at, updated_at)
       VALUES ('gone', 'projection', 1, 1);
@@ -504,9 +508,15 @@ describe("CuedDatabase", () => {
     const stale = sql
       .prepare("SELECT message_id FROM messages_fts WHERE messages_fts MATCH 'obsolete'")
       .pluck();
-    db.enqueueMessageFtsIndex(["x"], "projection");
-    expect(db.drainMessageFtsIndexQueue(3)).toEqual({ claimed: 1, indexed: 0, failed: 0 });
+    db.enqueueMessageFtsIndex(["live", "missing", "x"], "projection");
+    expect(db.drainMessageFtsIndexQueue(3)).toEqual({ claimed: 3, indexed: 1, failed: 0 });
     expect(stale.all()).toEqual(["y"]);
+    expect(
+      sql
+        .prepare("SELECT message_id FROM messages_fts WHERE messages_fts MATCH 'current'")
+        .pluck()
+        .get(),
+    ).toBe("live");
     db.drainMessageFtsIndexQueue(3);
     expect(stale.all()).toEqual([]);
     db.close();

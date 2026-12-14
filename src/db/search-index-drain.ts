@@ -54,6 +54,14 @@ function replaceSearchDocuments(
   values: string[] | bigint[],
 ): number {
   const list = placeholders(values.length);
+  // Hashed message IDs feed FTS5 in random rowid order, causing extra segment
+  // writes. Order only the selected batch, resolving IDs through the covering
+  // index first so SQLite needn't sort message bodies and attachment text.
+  const selection =
+    key === "message_id" && values.length > 1
+      ? `WHERE message_rowid IN (SELECT rowid FROM messages WHERE id IN (${list}))
+         ORDER BY message_rowid`
+      : `WHERE ${key} IN (${list})`;
   const indexed = sqlite
     .prepare(
       `INSERT OR REPLACE INTO messages_fts (
@@ -63,7 +71,7 @@ function replaceSearchDocuments(
        SELECT message_rowid, message_id, sender_name, conversation_name, participant_names,
          attachment_text, content
        FROM message_fts_source
-       WHERE ${key} IN (${list})`,
+       ${selection}`,
     )
     .run(...values).changes;
   if (indexed < values.length) {
