@@ -453,6 +453,65 @@ describe("CuedDatabase", () => {
     db.close();
   });
 
+  it("sweeps tied timestamps without rounding rowids and replaces obsolete search terms", () => {
+    const db = createDb();
+    const sql = db.sqliteHandle();
+    sql.exec(`
+      INSERT INTO conversations (id, platform, account_key, source_conversation_key, type, name, created_at, updated_at)
+      VALUES ('chat', 'slack', 'a', 'chat', 'group', 'Launch', 1, 1);
+      INSERT INTO messages (rowid, id, platform, account_key, platform_message_id, conversation_id, sent_at, content, created_at, updated_at)
+      VALUES (9007199254740993, 'x', 'slack', 'a', 'x', 'chat', 1, 'first', 1, 1),
+             (9007199254740994, 'y', 'slack', 'a', 'y', 'chat', 1, 'second', 1, 1);
+      INSERT INTO message_attachments (id, message_id, platform, account_key, source_attachment_key, filename, created_at, updated_at)
+      VALUES ('doc', 'x', 'slack', 'a', 'doc', 'brief.txt', 1, 1);
+      INSERT INTO message_fts_conversation_queue (conversation_id, reason, queued_at, updated_at)
+      VALUES ('chat', 'projection', 1, 1);
+    `);
+    const matches = (query: string) =>
+      sql
+        .prepare("SELECT message_id FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rowid")
+        .pluck()
+        .all(query);
+    expect(db.drainMessageFtsIndexQueue(1).indexed).toBe(1);
+    expect(matches("Launch brief first")).toEqual(["x"]);
+    expect(db.drainMessageFtsIndexQueue(1).indexed).toBe(1);
+    expect(matches("Launch")).toEqual(["x", "y"]);
+
+    // A rename resets the cursor even if a previous sweep has already reached the end.
+    sql.exec(`
+      UPDATE conversations SET name = 'Orbit';
+      DELETE FROM message_attachments;
+      UPDATE message_fts_conversation_queue SET after_sent_at = NULL, after_rowid = NULL;
+    `);
+    expect(db.drainMessageFtsIndexQueue(3).indexed).toBe(2);
+    expect(matches("Launch OR brief")).toEqual([]);
+    expect(matches("Orbit")).toEqual(["x", "y"]);
+    db.close();
+  });
+
+  it("removes orphaned legacy documents through both search queues", () => {
+    const db = createDb();
+    const sql = db.sqliteHandle();
+    sql.exec(`
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO messages (id, platform, account_key, platform_message_id, conversation_id, sent_at, created_at, updated_at)
+      VALUES ('x', 'slack', 'a', 'x', 'gone', 1, 1, 1), ('y', 'slack', 'a', 'y', 'gone', 1, 1, 1);
+      PRAGMA foreign_keys = ON;
+      INSERT INTO messages_fts (rowid, message_id, content) SELECT rowid, id, 'obsolete' FROM messages;
+      INSERT INTO message_fts_conversation_queue (conversation_id, reason, queued_at, updated_at)
+      VALUES ('gone', 'projection', 1, 1);
+    `);
+    const stale = sql
+      .prepare("SELECT message_id FROM messages_fts WHERE messages_fts MATCH 'obsolete'")
+      .pluck();
+    db.enqueueMessageFtsIndex(["x"], "projection");
+    expect(db.drainMessageFtsIndexQueue(3)).toEqual({ claimed: 1, indexed: 0, failed: 0 });
+    expect(stale.all()).toEqual(["y"]);
+    db.drainMessageFtsIndexQueue(3);
+    expect(stale.all()).toEqual([]);
+    db.close();
+  });
+
   it("requeues message FTS indexing work an older build left claimed", async () => {
     const db = createDb();
     const timestamp = Date.now();

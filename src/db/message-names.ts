@@ -91,7 +91,8 @@ const RESOLVED_CONVERSATION_NAME =
  * Re-derives the names of the messages matching `scope` (a WHERE condition on `messages`,
  * which may hold bound parameters) and returns the ids of those whose names changed. Rows
  * whose names are already right are not written, so they are neither rewritten on disk nor
- * reported for search re-indexing.
+ * reported for search re-indexing. Check the conversation first so that a rename can
+ * skip the expensive sender lookup in WHERE and resolve it just once in SET.
  */
 export function refreshMessageNamesStatement(scope: string): string {
   return `
@@ -101,8 +102,8 @@ export function refreshMessageNamesStatement(scope: string): string {
       conversation_name = ${RESOLVED_CONVERSATION_NAME}
     WHERE (${scope})
       AND (
-        sender_name IS NOT ${RESOLVED_SENDER_NAME}
-        OR conversation_name IS NOT ${RESOLVED_CONVERSATION_NAME}
+        conversation_name IS NOT ${RESOLVED_CONVERSATION_NAME}
+        OR sender_name IS NOT ${RESOLVED_SENDER_NAME}
       )
     RETURNING id
   `;
