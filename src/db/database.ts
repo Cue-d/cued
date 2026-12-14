@@ -3220,6 +3220,7 @@ export class CuedDatabase {
       })
       .where(and(this.syncRunClaimPredicate(runId, claim), eq(syncRuns.status, "ingesting")))
       .run();
+    this.statusReadCache.recordUncountedWrite(result);
     return Number(result.changes) > 0;
   }
 
@@ -3230,8 +3231,7 @@ export class CuedDatabase {
     errorCode?: string | null,
     claim?: SyncRunClaim,
   ): boolean {
-    let updated = false;
-    this.writeTransaction((tx) => {
+    return this.writeTransaction((tx) => {
       const run = tx
         .select({
           platform: syncRuns.platform,
@@ -3240,45 +3240,26 @@ export class CuedDatabase {
         .from(syncRuns)
         .where(eq(syncRuns.id, runId))
         .get();
-      const values: {
-        status: SyncRunStatus;
-        finishedAt: number;
-        ownerId: null;
-        leaseExpiresAt: null;
-        lastProgressAt: number;
-        errorCode: string | null;
-        detailsJson?: string | null;
-      } =
-        details === undefined
-          ? {
-              status: "failed",
-              finishedAt: now(),
-              ownerId: null,
-              leaseExpiresAt: null,
-              lastProgressAt: now(),
-              errorCode: errorCode ?? null,
-            }
-          : {
-              status: "failed",
-              finishedAt: now(),
-              ownerId: null,
-              leaseExpiresAt: null,
-              lastProgressAt: now(),
-              errorCode: errorCode ?? null,
-              detailsJson: safeStringifyJson(details),
-            };
-
+      const timestamp = now();
+      const detailsJson = safeStringifyJson(details);
       const result = tx
         .update(syncRuns)
-        .set(values)
+        .set({
+          status: "failed",
+          finishedAt: timestamp,
+          ownerId: null,
+          leaseExpiresAt: null,
+          lastProgressAt: timestamp,
+          errorCode: errorCode ?? null,
+          detailsJson: details === undefined ? undefined : detailsJson,
+        })
         .where(this.syncRunClaimPredicate(runId, claim))
         .run();
-      updated = Number(result.changes) > 0;
-      if (!updated) {
-        return;
-      }
+      if (!result.changes) return false;
+      this.statusReadCache.recordUncountedWrite(result);
 
-      tx.insert(syncRunErrors)
+      const error = tx
+        .insert(syncRunErrors)
         .values({
           id: randomUUID(),
           syncRunId: runId,
@@ -3286,12 +3267,13 @@ export class CuedDatabase {
           accountKey: run?.accountKey ?? null,
           errorCode: errorCode ?? null,
           errorMessage,
-          detailsJson: safeStringifyJson(details),
-          createdAt: now(),
+          detailsJson,
+          createdAt: timestamp,
         })
         .run();
+      this.statusReadCache.recordUncountedWrite(error);
+      return true;
     });
-    return updated;
   }
 
   getLatestSyncRunError(
@@ -3420,7 +3402,7 @@ export class CuedDatabase {
   }
 
   recordCheckpointError(platform: Platform, accountKey: string, errorSummary: string): void {
-    this.db
+    const result = this.db
       .update(syncCheckpoints)
       .set({
         lastErrorAt: now(),
@@ -3431,6 +3413,7 @@ export class CuedDatabase {
         and(eq(syncCheckpoints.platform, platform), eq(syncCheckpoints.accountKey, accountKey)),
       )
       .run();
+    this.statusReadCache.recordUncountedWrite(result);
   }
 
   insertRawEvent(event: RawEventInput): boolean {
