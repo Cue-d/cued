@@ -319,7 +319,12 @@ struct Command {
     case ("contacts", "dump"):
       try writeJSON(dumpContacts())
     case ("contacts", "status"):
-      try writeJSON(["status": contactsAuthorizationStatus()])
+      let authorization = contactsAuthorizationStatus()
+      var result = ["status": authorization]
+      if authorization == "authorized", flags.contains("--history-token") {
+        result["historyToken"] = CNContactStore().currentHistoryToken?.base64EncodedString()
+      }
+      try writeJSON(result)
     case ("contacts", "watch"):
       try streamContactChanges()
     case ("imessage", "dump"):

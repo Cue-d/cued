@@ -59,16 +59,22 @@ function loadContactsFromFile(path: string): ContactRecordInput[] {
   throw new Error(`Unsupported contacts file shape: ${path}`);
 }
 
-function loadContactsFromNativeBinary(path: string): ContactRecordInput[] {
-  const statusStdout = execFileSync(path, ["contacts", "status"], {
+function nativeHistoryToken(path: string): string | undefined {
+  const statusStdout = execFileSync(path, ["contacts", "status", "--history-token"], {
     encoding: "utf8",
     timeout: 10_000,
   });
-  const status = JSON.parse(statusStdout) as { status?: string };
+  const status = JSON.parse(statusStdout) as { status?: string; historyToken?: string };
   if (status.status !== "authorized") {
     throw new Error(`Contacts permission is ${status.status ?? "unknown"}`);
   }
 
+  return typeof status.historyToken === "string" && status.historyToken
+    ? dedupeKey(status.historyToken)
+    : undefined;
+}
+
+function loadContactsFromNativeBinary(path: string): ContactRecordInput[] {
   const stdout = execFileSync(path, ["contacts", "dump"], {
     encoding: "utf8",
     timeout: 120_000,
@@ -133,8 +139,23 @@ export function resolveContactsLoader(
   return { kind: "jxa" };
 }
 
-export function buildContactsSyncBundle(): SyncBundle {
+export function buildContactsSyncBundle(sourceCursor?: unknown): SyncBundle {
   const loader = resolveContactsLoader();
+  const sourceAccounts = [
+    { platform: "contacts", accountKey: "local", displayName: "macOS Contacts" },
+  ] satisfies SyncBundle["sourceAccounts"];
+
+  // Sample before the dump. Changes racing the export will force another pass next time.
+  const historyTokenHash = loader.kind === "native" ? nativeHistoryToken(loader.path) : undefined;
+  if (
+    historyTokenHash &&
+    sourceCursor &&
+    typeof sourceCursor === "object" &&
+    "historyTokenHash" in sourceCursor &&
+    sourceCursor.historyTokenHash === historyTokenHash
+  ) {
+    return { sourceAccounts, rawEvents: [], sourceCursor, syncMode: "incremental" };
+  }
   const contacts =
     loader.kind === "file"
       ? loadContactsFromFile(loader.path)
@@ -145,13 +166,7 @@ export function buildContactsSyncBundle(): SyncBundle {
   const observedBase = Date.now();
 
   return {
-    sourceAccounts: [
-      {
-        platform: "contacts",
-        accountKey: "local",
-        displayName: "macOS Contacts",
-      },
-    ],
+    sourceAccounts,
     rawEvents: contacts.map((contact, index) => ({
       id: randomUUID(),
       platform: "contacts",
@@ -185,7 +200,7 @@ export function buildContactsSyncBundle(): SyncBundle {
       } satisfies ContactObservationPayload,
       sourceVersion: "contacts-v1",
     })),
-    sourceCursor: { snapshotAt: observedBase },
+    sourceCursor: { snapshotAt: observedBase, historyTokenHash },
     syncMode: "full",
   };
 }
