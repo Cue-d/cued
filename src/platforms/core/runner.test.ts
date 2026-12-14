@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const { getAdapterDefinitionMock, spawnMock } = vi.hoisted(() => ({
@@ -37,8 +38,8 @@ import { SyncInterruptedBySleep } from "../../core/system-sleep.js";
 import { AdapterWorkerError, runAdapter } from "./runner.js";
 
 class MockChild extends EventEmitter {
-  stdout = new EventEmitter();
-  stderr = new EventEmitter();
+  stdout = new PassThrough();
+  stderr = new PassThrough();
   kill = vi.fn();
 }
 
@@ -67,14 +68,11 @@ describe("adapter runner", () => {
     spawnMock.mockReturnValue(child);
 
     const promise = runAdapter("slack", "workspace-a");
-    child.stdout.emit(
-      "data",
-      Buffer.from(
-        JSON.stringify({
-          ok: false,
-          error: "Slack API error: rate_limited",
-        }),
-      ),
+    child.stdout.end(
+      JSON.stringify({
+        ok: false,
+        error: "Slack API error: rate_limited",
+      }),
     );
     child.emit("close", 1);
 
@@ -87,15 +85,12 @@ describe("adapter runner", () => {
     spawnMock.mockReturnValue(child);
 
     const promise = runAdapter("slack", "workspace-a");
-    child.stdout.emit(
-      "data",
-      Buffer.from(
-        JSON.stringify({
-          ok: false,
-          error: "Authentication failed: 302 Found",
-          errorCode: "auth_invalid",
-        }),
-      ),
+    child.stdout.end(
+      JSON.stringify({
+        ok: false,
+        error: "Authentication failed: 302 Found",
+        errorCode: "auth_invalid",
+      }),
     );
     child.emit("close", 1);
 
@@ -153,17 +148,15 @@ describe("adapter runner", () => {
     const promise = runAdapter("signal", "default");
     vi.setSystemTime(Date.now() + 60_000);
     await vi.advanceTimersByTimeAsync(50);
-    child.stdout.emit(
-      "data",
-      Buffer.from(
-        JSON.stringify({
-          ok: true,
-          bundle: { sourceAccounts: [], rawEvents: [{ id: "received-message" }] },
-        }),
-      ),
+    const message = { id: "received-message", text: "Zoë 🌙" };
+    const payload = Buffer.from(
+      JSON.stringify({ ok: true, bundle: { sourceAccounts: [], rawEvents: [message] } }),
     );
+    const split = payload.indexOf("🌙") + 1;
+    child.stdout.write(payload.subarray(0, split));
+    child.stdout.end(payload.subarray(split));
     child.emit("close", 0);
-    await expect(promise).resolves.toMatchObject({ rawEvents: [{ id: "received-message" }] });
+    await expect(promise).resolves.toMatchObject({ rawEvents: [message] });
     expect(child.kill).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -185,17 +178,14 @@ describe("adapter runner", () => {
     spawnMock.mockReturnValue(child);
 
     const promise = runAdapter("signal", "default");
-    child.stdout.emit(
-      "data",
-      Buffer.from(
-        JSON.stringify({
-          ok: true,
-          bundle: {
-            sourceAccounts: [],
-            rawEvents: [],
-          },
-        }),
-      ),
+    child.stdout.end(
+      JSON.stringify({
+        ok: true,
+        bundle: {
+          sourceAccounts: [],
+          rawEvents: [],
+        },
+      }),
     );
     child.emit("close", 0);
 

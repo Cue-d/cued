@@ -82,12 +82,13 @@ export async function runAdapter(
     };
     let timeout = setTimeout(checkDeadline, Math.min(1_000, definition.workerTimeoutMs));
 
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
+    // A pipe can split a UTF-8 character between chunks. Decode each stream continuously.
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
     });
 
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
     });
 
     child.on("error", (error) => {
