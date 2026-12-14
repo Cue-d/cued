@@ -116,6 +116,42 @@ export function writeGmailSecret(accountKey: string, credentials: StoredGmailCre
   );
 }
 
+// A Gmail worker has no durable state until its bundle succeeds. Retry the
+// individual request once instead of replaying an entire page on the next poll.
+const BEFORE_CONNECT = new Set(["EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
+const READ_INTERRUPTED = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+async function gmailRequest<T>(phase: "read" | "refresh", send: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await send();
+    } catch (error) {
+      const cause = error instanceof TypeError ? error.cause : null;
+      const code = cause instanceof Error && "code" in cause ? cause.code : null;
+      // Do not replay a refresh POST that may already have reached Google.
+      if (
+        typeof code !== "string" ||
+        !(BEFORE_CONNECT.has(code) || (phase === "read" && READ_INTERRUPTED.has(code)))
+      ) {
+        throw error;
+      }
+      if (attempt > 0) {
+        // Worker errors cross a JSON boundary. Include only a known code, never URLs or headers.
+        throw new Error(`Gmail ${phase} fetch failed after retry (${code})`, { cause: error });
+      }
+      // Stagger retries across accounts when the network comes back.
+      await new Promise((resolve) => setTimeout(resolve, 250 + Math.random() * 500));
+    }
+  }
+}
+
 export class GmailClient {
   private credentials: StoredGmailCredentials;
 
@@ -182,17 +218,23 @@ export class GmailClient {
 
   private async request<T>(path: string): Promise<T> {
     await this.refreshIfNeeded();
-    const send = () =>
-      fetch(`https://gmail.googleapis.com${path}`, {
-        headers: { authorization: `Bearer ${this.credentials.accessToken}` },
+    const send = (allowRefresh: boolean) =>
+      gmailRequest("read", async () => {
+        const response = await fetch(`https://gmail.googleapis.com${path}`, {
+          headers: { authorization: `Bearer ${this.credentials.accessToken}` },
+        });
+        if (allowRefresh && response.status === 401) {
+          await response.body?.cancel();
+          return { response, parsed: null };
+        }
+        return { response, parsed: await response.json() };
       });
-    let response = await send();
-    if (response.status === 401) {
-      await response.body?.cancel();
+    let result = await send(true);
+    if (result.response.status === 401) {
       await this.refreshIfNeeded(true);
-      response = await send();
+      result = await send(false);
     }
-    const parsed = (await response.json()) as Record<string, unknown>;
+    const { response, parsed } = result;
     if (!response.ok) {
       throw new GmailApiError(response.status, parsed);
     }
@@ -204,16 +246,18 @@ export class GmailClient {
       return;
     }
     const { config } = readGoogleOAuthClientConfigForCredentials(this.credentials);
-    const response = await fetch(config.tokenUri, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_id: config.clientId,
-        client_secret: config.clientSecret,
-        grant_type: "refresh_token",
-        refresh_token: this.credentials.refreshToken,
+    const response = await gmailRequest("refresh", () =>
+      fetch(config.tokenUri, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: config.clientId,
+          client_secret: config.clientSecret,
+          grant_type: "refresh_token",
+          refresh_token: this.credentials.refreshToken,
+        }),
       }),
-    });
+    );
     const parsed = (await response.json()) as Record<string, unknown>;
     if (!response.ok || typeof parsed.access_token !== "string") {
       throw new GmailRefreshError(
