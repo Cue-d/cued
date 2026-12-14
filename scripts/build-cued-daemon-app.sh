@@ -343,6 +343,11 @@ export CUED_SLACK_HELPER_BINARY="\${CUED_SLACK_HELPER_BINARY:-\$SCRIPT_DIR/helpe
 export CUED_WHATSAPP_HELPER_BINARY="\${CUED_WHATSAPP_HELPER_BINARY:-\$SCRIPT_DIR/helpers/cued-whatsapp-helper}"
 export CUED_APP_VERSION="$APP_VERSION"
 export CUED_RELEASE_CHANNEL="$RELEASE_CHANNEL"
+# Favor a smaller heap only for the long-lived daemon. Keep one-shot commands
+# and child processes on Node's normal throughput settings.
+if [[ "\${1:-}" == daemon ]]; then
+  exec "\$NODE_BIN" --optimize-for-size "\$RUNTIME_ROOT/dist/cli.js" "\$@"
+fi
 exec "\$NODE_BIN" "\$RUNTIME_ROOT/dist/cli.js" "\$@"
 EOF
 chmod +x "$RESOURCES_DIR/cued-cli"

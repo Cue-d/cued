@@ -15,6 +15,7 @@ import {
   type StoredGmailCredentials,
 } from "../../gmail/oauth/client.js";
 import type { AuthSessionSummary, IntegrationStateSummary } from "../state/types.js";
+import { workerExecArgv } from "../worker-args.js";
 
 const DEFAULT_OAUTH_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -193,7 +194,7 @@ export function startOAuthAuthSession(
 ): OAuthAuthHandle {
   const child = spawn(
     process.execPath,
-    [...process.execArgv, import.meta.filename, JSON.stringify({ session, integration })],
+    [...workerExecArgv(), import.meta.filename, JSON.stringify({ session, integration })],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
   const stdoutChunks: Buffer[] = [];
