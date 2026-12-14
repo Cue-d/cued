@@ -54,20 +54,10 @@ import { refreshLocalIntegrationStates } from "../../platforms/core/state/local-
 import { invalidateIntegrationAuth } from "../../platforms/core/state/mutations.js";
 import { refreshManagedIntegrationStates } from "../../platforms/core/state/refresh.js";
 import { reconcileAbandonedAuthSessions } from "../../platforms/core/state/status.js";
-import type { SyncContinuation } from "../../platforms/core/sync.js";
+import type { SyncBundle } from "../../platforms/core/sync.js";
 import { isDiscordAuthInvalidationError } from "../../platforms/discord/api/client.js";
 import { warmSlackHelperInspection } from "../../platforms/slack/helper/binary.js";
 import { warmWhatsAppHelperInspection } from "../../platforms/whatsapp/helper/pair.js";
-import { buildWhatsAppRawEventsFromSnapshot } from "../../platforms/whatsapp/sync/events.js";
-import {
-  addWhatsAppResyncStats,
-  buildWhatsAppMessagesProof,
-  emptyWhatsAppResyncStats,
-  mergeWhatsAppResyncCoverage,
-  parseWhatsAppSourceCursor,
-  selectWhatsAppHelperSinceMs,
-  summarizeWhatsAppMessageCoverage,
-} from "../../platforms/whatsapp/sync/proof.js";
 import { durationBucket, errorTelemetryProperties } from "../../telemetry/context.js";
 import { DaemonTelemetryQueue } from "../../telemetry/queue.js";
 import type { DaemonEvent, DaemonEventTopic } from "../ipc.js";
@@ -133,7 +123,6 @@ import {
   getRealtimeProjectionEnabled,
   getSignalReconnectSyncCooldownMs,
   getSyncContinueDelayMsForPlatform,
-  getWhatsAppResyncPageBudget,
   INGEST_RUN_LEASE_MS,
   LEGACY_BROWSER_PROFILE_CLEANUP_RETRY_MS,
   MENU_BAR_STATUS_EVENT_DEBOUNCE_MS,
@@ -165,7 +154,7 @@ import {
   isScheduledSyncDue,
   SchedulerWakeDetector,
 } from "./sync-pacing.js";
-import { requestWhatsAppHistoryBackfillOnce } from "./whatsapp-sync.js";
+import { ingestWhatsAppHistory } from "./whatsapp-sync.js";
 import {
   BusyRetryingTimerJob,
   SQLITE_BUSY_SKIPPED,
@@ -173,7 +162,6 @@ import {
 } from "./write-lock.js";
 
 const daemonLogger = createLogger("daemon");
-const whatsAppLogger = createLogger("whatsapp");
 
 export async function runDaemon(): Promise<void> {
   const daemonLease = await acquireDaemonLease();
@@ -979,43 +967,24 @@ export async function runDaemon(): Promise<void> {
         "sync_runs.details_json",
       );
       const checkpoint = db.getCheckpoint(currentRun.platform, accountKey);
-      const sourceCursor = safeParseJsonRecord(
-        checkpoint?.source_cursor_json ?? null,
-        "sync_checkpoints.source_cursor_json",
-      );
-      const envOverrides = {
-        ...buildAdapterInvocationEnv({
-          platform,
-          checkpointSourceCursorJson: checkpoint?.source_cursor_json ?? null,
-          proofs: selectAdapterInvocationProofs({
-            platform,
-            proofs: db.listSyncProofs(platform, accountKey),
-            sourceCursor,
-          }),
-        }),
-        ...(platform === "whatsapp" && runDetails?.source === "whatsapp_desktop"
-          ? { CUED_WHATSAPP_SYNC_SOURCE: "desktop_db" }
-          : {}),
-      };
-
-      const adapterStartedAt = now();
-      let adapterFetchMs = 0;
       let rawEventInsertMs = 0;
       let ingestedCount = 0;
-      let bundleHasMore = false;
-      let bundleSyncMode: "full" | "incremental" = checkpoint?.source_cursor_json
-        ? "incremental"
-        : "full";
-      let bundleSourceCursor: Record<string, unknown> | null = null;
-      let bundleContinuation: SyncContinuation | null = null;
-      let runDiagnostics: Record<string, unknown> | null = null;
-      let checkpointLastSuccessAt = now();
-      let sourceAccounts: Array<{
-        platform: Platform;
-        accountKey: string;
-        displayName?: string | null;
-      }> = [];
       let insertResult = EMPTY_RAW_EVENT_INSERT_RESULT;
+      const insertPage = async (events: SyncBundle["rawEvents"]) => {
+        ingestedCount += events.length;
+        const started = now();
+        const inserted = await insertRawEventsYielding(
+          db,
+          withRawEventAcquisitionMode(events, "sync"),
+          ingestInsertHooks,
+        );
+        rawEventInsertMs += now() - started;
+        insertResult =
+          insertResult === EMPTY_RAW_EVENT_INSERT_RESULT
+            ? inserted
+            : mergeRawEventInsertResults(insertResult, inserted);
+      };
+
       telemetry.enqueue("helper_started", {
         component: "sync",
         operation: "adapter",
@@ -1026,163 +995,45 @@ export async function runDaemon(): Promise<void> {
         helper_kind: platform,
       });
 
+      let bundle: Omit<SyncBundle, "rawEvents">;
+      let adapterFetchMs: number;
+      let helperLastSuccessAt: number | undefined;
       if (platform === "whatsapp" && runDetails?.source !== "whatsapp_desktop") {
         const session = await whatsAppRealtime.waitForConnected(accountKey, 10_000);
         if (!session?.isConnected()) {
           throw new Error(`WhatsApp session is not connected for '${accountKey}'`);
         }
-
-        sourceAccounts = [
-          {
-            platform: "whatsapp",
-            accountKey,
-            displayName: "WhatsApp",
-          },
-        ];
-        const whatsappCursor = parseWhatsAppSourceCursor(sourceCursor);
-        let cursor: string | null = whatsappCursor.resyncCursor ?? null;
-        bundleSyncMode = cursor
-          ? (whatsappCursor.resyncSyncMode ??
-            (checkpoint?.sync_mode as "full" | "incremental") ??
-            "full")
-          : checkpoint?.source_cursor_json
-            ? "incremental"
-            : "full";
-        const sinceMs = selectWhatsAppHelperSinceMs({
-          cursor,
-          sourceCursor: whatsappCursor,
-          syncMode: bundleSyncMode,
-          checkpointLastSuccessAt: checkpoint?.last_success_at ?? null,
-        });
-        const resyncStartedAt = whatsappCursor.resyncStartedAt ?? ingestStartedAt;
-        const pageBudget = getWhatsAppResyncPageBudget();
-        let pageCount = 0;
-        let resyncStats = whatsappCursor.resyncStats ?? emptyWhatsAppResyncStats();
-        let resyncCoverage = whatsappCursor.resyncCoverage ?? {
-          oldestMessageAt: null,
-          newestMessageAt: null,
-        };
-        let historyBackfillRequestedAt = whatsappCursor.historyBackfillRequestedAt;
-        if (!cursor && historyBackfillRequestedAt == null) {
-          const anchors = db.listWhatsAppHistoryBackfillAnchors(accountKey, 25);
-          if (anchors.length > 0) {
-            const backfill = await requestWhatsAppHistoryBackfillOnce({
-              anchors,
-              request: (request) => session.requestHistoryBackfill(request),
-            });
-            historyBackfillRequestedAt = backfill.historyBackfillRequestedAt ?? undefined;
-            runDiagnostics = {
-              ...(runDiagnostics ?? {}),
-              historyBackfill: backfill.diagnostics,
-            };
-            if (backfill.historyBackfillRequestedAt == null) {
-              whatsAppLogger.warn("history backfill request failed", {
-                accountKey,
-                error:
-                  typeof backfill.diagnostics.error === "string"
-                    ? backfill.diagnostics.error
-                    : "unknown",
-              });
-            }
-          }
-        }
-        let hasMore = false;
-        let lastCompletedAt = now();
-        do {
-          // Checked on both sides of the fetch: before, so a reset or reclaimed run stops asking
-          // for pages; after, because the helper can take a while and everything below (rows,
-          // proof, cursor) would otherwise be written back over what the reset just deleted.
-          // Each check also renews the lease.
-          assertRunStillOwned();
-          const pageFetchStartedAt = now();
-          const page = await session.resync({
-            cursor,
-            sinceMs,
-            limit: 1000,
-          });
-          assertRunStillOwned();
-          adapterFetchMs += now() - pageFetchStartedAt;
-          pageCount += 1;
-          const pageCoverage = summarizeWhatsAppMessageCoverage(page.messages ?? []);
-
-          const rawEvents = withRawEventAcquisitionMode(
-            buildWhatsAppRawEventsFromSnapshot({
-              accountKey,
-              snapshot: page,
-            }),
-            "sync",
-          );
-          ingestedCount += rawEvents.length;
-          resyncStats = addWhatsAppResyncStats(resyncStats, {
-            pageCount: 1,
-            contactCount: page.contacts?.length ?? 0,
-            chatCount: page.chats?.length ?? 0,
-            messageCount: page.messages?.length ?? 0,
-            rawEventCount: rawEvents.length,
-          });
-          resyncCoverage = mergeWhatsAppResyncCoverage(resyncCoverage, pageCoverage);
-          lastCompletedAt = page.completedAt ?? now();
-          hasMore = page.hasMore;
-          cursor = page.nextCursor ?? null;
-
-          const pageInsertStartedAt = now();
-          const pageInsertResult = await insertRawEventsYielding(db, rawEvents, ingestInsertHooks);
-          rawEventInsertMs += now() - pageInsertStartedAt;
-          assertRunStillOwned();
-          insertResult = mergeRawEventInsertResults(insertResult, pageInsertResult);
-        } while (hasMore && pageCount < pageBudget);
-
-        bundleHasMore = hasMore;
-        bundleContinuation = hasMore
-          ? {
-              reason: "account_pagination",
-              detail: "WhatsApp helper resync page remains",
-              scope: {
-                kind: "account",
-                key: "messages",
-                proofKind: "messages",
-              },
-            }
-          : null;
-        bundleSourceCursor = {
-          ...(whatsappCursor.desktopDb ? { desktopDb: whatsappCursor.desktopDb } : {}),
-          ...(historyBackfillRequestedAt != null ? { historyBackfillRequestedAt } : {}),
-          lastSyncAt: hasMore
-            ? (whatsappCursor.lastSyncAt ?? checkpoint?.last_success_at)
-            : lastCompletedAt,
-          ...(hasMore
-            ? {
-                resyncCursor: cursor,
-                resyncSinceMs: sinceMs,
-                resyncStartedAt,
-                resyncSyncMode: bundleSyncMode,
-                resyncStats,
-                resyncCoverage,
-              }
-            : {}),
-        };
-        checkpointLastSuccessAt = hasMore
-          ? (checkpoint?.last_success_at ?? lastCompletedAt)
-          : lastCompletedAt;
-        db.upsertSyncProof({
-          platform,
+        const history = await ingestWhatsAppHistory({
+          session,
           accountKey,
-          proof: buildWhatsAppMessagesProof({
-            accountKey,
-            syncMode: bundleSyncMode,
-            observedAt: now(),
-            runStartedAt: resyncStartedAt,
-            hasMore,
-            nextCursor: cursor,
-            sinceMs,
-            completedAt: lastCompletedAt,
-            stats: resyncStats,
-            coverage: resyncCoverage,
+          checkpoint,
+          ingestStartedAt,
+          listAnchors: () => db.listWhatsAppHistoryBackfillAnchors(accountKey, 25),
+          assertRunStillOwned,
+          insertPage,
+        });
+        assertRunStillOwned();
+        bundle = history.bundle;
+        adapterFetchMs = history.adapterFetchMs;
+        helperLastSuccessAt = history.lastSuccessAt;
+      } else {
+        const envOverrides = buildAdapterInvocationEnv({
+          platform,
+          checkpointSourceCursorJson: checkpoint?.source_cursor_json,
+          proofs: selectAdapterInvocationProofs({
+            platform,
+            proofs: db.listSyncProofs(platform, accountKey),
+            sourceCursor: safeParseJsonRecord(
+              checkpoint?.source_cursor_json,
+              "sync_checkpoints.source_cursor_json",
+            ),
           }),
         });
-      } else {
+        if (platform === "whatsapp") envOverrides.CUED_WHATSAPP_SYNC_SOURCE = "desktop_db";
+
+        const adapterStartedAt = now();
         db.updateRunProgress(currentRun.id, { leaseMs: INGEST_RUN_LEASE_MS, claim: runClaim });
-        const bundle =
+        const { rawEvents, ...metadata } =
           platform === "signal"
             ? await runSignalSyncExclusively(
                 accountKey,
@@ -1193,53 +1044,38 @@ export async function runDaemon(): Promise<void> {
         // The fetch can take a long time. If the source was reset or the run reclaimed while it
         // ran, recording this bundle and its cursor would skip whatever was deleted.
         assertRunStillOwned();
-        sourceAccounts = bundle.sourceAccounts as typeof sourceAccounts;
-        bundleSourceCursor =
-          (bundle.sourceCursor as Record<string, unknown> | undefined | null) ?? null;
-        bundleSyncMode = bundle.syncMode ?? bundleSyncMode;
-        bundleHasMore = bundle.hasMore ?? false;
-        bundleContinuation = bundle.continuation ?? null;
-        const bundleDiagnostics =
-          bundle.diagnostics && Object.keys(bundle.diagnostics).length > 0
-            ? bundle.diagnostics
-            : null;
-        ingestedCount = bundle.rawEvents.length;
-        const rawEventInsertStartedAt = now();
-        insertResult = await insertRawEventsYielding(
-          db,
-          withRawEventAcquisitionMode(bundle.rawEvents, "sync"),
-          ingestInsertHooks,
-        );
-        rawEventInsertMs = now() - rawEventInsertStartedAt;
-        const bundleProofs = Array.isArray(bundle.proofs) ? bundle.proofs : [];
-        for (const proof of bundleProofs) {
-          db.upsertSyncProof({
-            platform,
-            accountKey,
-            proof,
-          });
-        }
-        if (platform === "discord") {
-          const discordHydration =
-            bundleDiagnostics &&
-            typeof bundleDiagnostics.discordHydration === "object" &&
-            bundleDiagnostics.discordHydration !== null
-              ? (bundleDiagnostics.discordHydration as Record<string, unknown>)
-              : null;
-          if (discordHydration?.partial === true) {
-            daemonLogger.warn("discord sync hydration partial", {
-              runId: currentRun.id,
-              platform,
-              accountKey,
-              diagnostics: discordHydration,
-            });
-          }
-        }
-        checkpointLastSuccessAt = now();
-        runDiagnostics = bundleDiagnostics;
+        await insertPage(rawEvents);
+        bundle = metadata;
       }
 
-      db.upsertSourceAccounts(sourceAccounts);
+      const bundleHasMore = bundle.hasMore ?? false;
+      const bundleSyncMode =
+        bundle.syncMode ?? (checkpoint?.source_cursor_json ? "incremental" : "full");
+      const bundleContinuation = bundle.continuation;
+      const runDiagnostics =
+        bundle.diagnostics && Object.keys(bundle.diagnostics).length > 0
+          ? bundle.diagnostics
+          : null;
+      if (Array.isArray(bundle.proofs)) {
+        for (const proof of bundle.proofs) db.upsertSyncProof({ platform, accountKey, proof });
+      }
+      const discordHydration = runDiagnostics?.discordHydration;
+      if (
+        platform === "discord" &&
+        discordHydration &&
+        typeof discordHydration === "object" &&
+        "partial" in discordHydration &&
+        discordHydration.partial === true
+      ) {
+        daemonLogger.warn("discord sync hydration partial", {
+          runId: currentRun.id,
+          platform,
+          accountKey,
+          diagnostics: discordHydration,
+        });
+      }
+      const checkpointLastSuccessAt = helperLastSuccessAt ?? now();
+      db.upsertSourceAccounts(bundle.sourceAccounts);
       const realtimeProjectionStartedAt = now();
       if (
         shouldProjectIngestRunInline({
@@ -1272,7 +1108,7 @@ export async function runDaemon(): Promise<void> {
         platform: currentRun.platform,
         accountKey,
         syncMode: checkpointSyncMode,
-        sourceCursor: bundleSourceCursor,
+        sourceCursor: bundle.sourceCursor ?? null,
         rawIngestWatermark: projection.max_raw_event_rowid,
         lastSuccessAt: checkpointLastSuccessAt,
       });
