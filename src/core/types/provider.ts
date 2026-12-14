@@ -198,6 +198,11 @@ export interface SyncScopeInput {
   metadata?: Record<string, unknown> | null;
 }
 
+export interface SyncProofFilter {
+  scope?: Pick<SyncScopeInput, "kind" | "key">;
+  status?: SyncProofStatus;
+}
+
 export interface SyncProofInput {
   scope: SyncScopeInput;
   proofKind: SyncProofKind;
