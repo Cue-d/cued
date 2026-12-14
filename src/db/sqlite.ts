@@ -186,6 +186,15 @@ function migrateDatabaseKeyToCurrentService(): boolean {
   return false;
 }
 
+/** Apply on each writer, since either the daemon or the worker may restart the WAL. */
+export function configureWalWriter(sqlite: Database.Database): void {
+  sqlite.pragma("journal_mode = WAL");
+  sqlite.pragma("synchronous = NORMAL");
+  // Keep room for ordinary syncs, but release excess space after a large import.
+  // This only limits reuse after checkpointing. Live frames can still grow freely.
+  sqlite.pragma(`journal_size_limit = ${16 * 1024 * 1024}`);
+}
+
 export function openSqliteDatabase(
   dbPath: string,
   options: SQLiteOpenOptions = {},

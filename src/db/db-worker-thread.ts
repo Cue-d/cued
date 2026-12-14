@@ -7,7 +7,7 @@ import {
   type DbWorkerResponse,
   runDbWorkerJob,
 } from "./db-worker-jobs.js";
-import { openSqliteDatabase } from "./sqlite.js";
+import { configureWalWriter, openSqliteDatabase } from "./sqlite.js";
 
 if (!parentPort) {
   throw new Error("db-worker-thread must run as a worker thread");
@@ -35,8 +35,7 @@ const connections: DbWorkerConnections = {
     // Deleting a sync run must cascade to its errors.
     sqlite.pragma("foreign_keys = ON");
     if (connection === "write") {
-      sqlite.pragma("journal_mode = WAL");
-      sqlite.pragma("synchronous = NORMAL");
+      configureWalWriter(sqlite);
     }
     handles[connection] = sqlite;
     return sqlite;
