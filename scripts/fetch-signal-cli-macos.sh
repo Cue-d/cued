@@ -127,6 +127,19 @@ mkdir -p "$stage_dir"
 mv "$signal_extracted_dir" "$stage_dir/signal-cli"
 mv "$jre_extracted_dir" "$stage_dir/jre"
 
+# The verified upstream archives include native libraries for multiple OSes.
+# Only prune unsigned JARs in staging. Keep both Mac architectures intact.
+for jar in "$stage_dir"/signal-cli/lib/{libsignal-client,sqlite-jdbc}-*.jar; do
+  [[ -f "$jar" ]] || continue
+  entries="$(/usr/bin/zipinfo -1 "$jar")"
+  if grep -Eiq '^META-INF/.*\.(SF|RSA|DSA|EC)$' <<<"$entries"; then
+    continue
+  fi
+  if grep -Eq '\.(so|dll)$' <<<"$entries"; then
+    /usr/bin/zip -qd "$jar" '*.so' '*.dll'
+  fi
+done
+
 cat > "$stage_dir/cued-signal-cli" <<'EOF'
 #!/usr/bin/env sh
 set -eu
