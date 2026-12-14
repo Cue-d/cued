@@ -147,6 +147,12 @@ fi
 
 bash "$ROOT_DIR/scripts/check-packaged-sqlite.sh" "$APP_BUNDLE"
 
+BUNDLED_NODE="$RESOURCES_PATH/runtime/node/bin/node"
+if [[ "$("$BUNDLED_NODE" -p 'process.versions.node')" != "$(<"$ROOT_DIR/.nvmrc")" ]]; then
+  echo "Bundled Node version differs from .nvmrc" >&2
+  exit 1
+fi
+
 if find "$RUNTIME_PATH" \( -type l -o -name '*.d.ts' -o -name '*.map' -o -name '*.ts' \) | grep -q .; then
   echo "Bundled runtime contains symlinks, TypeScript sources, declarations or source maps" >&2
   exit 1

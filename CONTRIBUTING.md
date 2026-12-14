@@ -6,7 +6,7 @@ Thanks for working on Cued. The project handles private local communication data
 
 Prerequisites:
 
-- Node.js 24
+- Node.js 24 (run `nvm install` to use the version in `.nvmrc`)
 - pnpm 10
 - macOS 13+ on Apple Silicon for the packaged app path
 - Swift 6 for native macOS changes
