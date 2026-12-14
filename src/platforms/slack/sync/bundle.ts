@@ -2,7 +2,7 @@ import type { SourceAccountInput } from "../../../core/types/provider.js";
 import { loadIntegrationSecret } from "../../core/secrets/keychain.js";
 import type { SyncBundle } from "../../core/sync.js";
 import { SlackHelperClient, SlackHelperError } from "../helper/client.js";
-import type { SlackMessagesResult, SlackTransport } from "../transport.js";
+import type { SlackMessagePageOptions, SlackMessagesResult, SlackTransport } from "../transport.js";
 import type { SlackConversation, SlackCredentials, SlackMessage, SlackUser } from "../types.js";
 import {
   buildSlackContactEvents,
@@ -478,6 +478,25 @@ async function listConversationMembers(
   return { memberIds: [...new Set(members)], error: null };
 }
 
+// Access restrictions belong in coverage proofs. Transient failures must
+// still escape the scan so the daemon retries the same checkpoint.
+async function fetchMessagePage(
+  client: SlackTransport,
+  conversationId: string,
+  options: SlackMessagePageOptions,
+  threadTs?: string,
+): Promise<SlackMessagesResult | SlackBackfillProofError> {
+  try {
+    return threadTs === undefined
+      ? await client.getHistory(conversationId, options)
+      : await client.getReplies(conversationId, threadTs, options);
+  } catch (error) {
+    const blocked = slackAccessProofError(error);
+    if (!blocked) throw error;
+    return blocked;
+  }
+}
+
 async function listConversationMessages(
   client: SlackTransport,
   conversationId: string,
@@ -500,19 +519,13 @@ async function listConversationMessages(
   let completedThreadCount = 0;
 
   do {
-    let result: SlackMessagesResult;
-    try {
-      result = await client.getHistory(conversationId, {
-        cursor,
-        oldest,
-        limit: messagesPageLimit,
-      });
-    } catch (error) {
-      const proofError = slackAccessProofError(error);
-      if (!proofError) {
-        throw error;
-      }
-      historyError = proofError;
+    const result = await fetchMessagePage(client, conversationId, {
+      cursor,
+      oldest,
+      limit: messagesPageLimit,
+    });
+    if (!("messages" in result)) {
+      historyError = result;
       break;
     }
 
@@ -532,19 +545,14 @@ async function listConversationMessages(
   for (const threadTs of threadParents) {
     let repliesCursor: string | undefined;
     do {
-      let result: SlackMessagesResult;
-      try {
-        result = await client.getReplies(conversationId, threadTs, {
-          cursor: repliesCursor,
-          oldest,
-          limit: repliesPageLimit,
-        });
-      } catch (error) {
-        const proofError = slackAccessProofError(error);
-        if (!proofError) {
-          throw error;
-        }
-        repliesError = proofError;
+      const result = await fetchMessagePage(
+        client,
+        conversationId,
+        { cursor: repliesCursor, oldest, limit: repliesPageLimit },
+        threadTs,
+      );
+      if (!("messages" in result)) {
+        repliesError = result;
         break;
       }
 
@@ -613,7 +621,6 @@ async function listConversationMessagesBatch(
   let completedThreadCount = Math.max(resumeState?.completedThreadCount ?? 0, 0);
   let activeThreadTs = resumeState?.activeThreadTs ?? null;
   let repliesCursor = resumeState?.repliesCursor ?? null;
-  let apiPagesRemaining = apiPageBudget;
   let historyError: SlackBackfillProofError | null = null;
   let repliesError: SlackBackfillProofError | null = null;
 
@@ -625,24 +632,17 @@ async function listConversationMessagesBatch(
     messages.push(message);
   };
 
-  while (apiPagesRemaining > 0) {
+  for (let page = 0; page < apiPageBudget; page++) {
     if (!historyComplete) {
-      let result: SlackMessagesResult;
-      try {
-        result = await client.getHistory(conversationId, {
-          cursor: historyCursor ?? undefined,
-          oldest,
-          limit: messagesPageLimit,
-        });
-      } catch (error) {
-        const proofError = slackAccessProofError(error);
-        if (!proofError) {
-          throw error;
-        }
-        historyError = proofError;
+      const result = await fetchMessagePage(client, conversationId, {
+        cursor: historyCursor ?? undefined,
+        oldest,
+        limit: messagesPageLimit,
+      });
+      if (!("messages" in result)) {
+        historyError = result;
         break;
       }
-      apiPagesRemaining -= 1;
       for (const message of result.messages) {
         if (message.reply_count && message.reply_count > 0) {
           pendingThreadTs.push(message.ts);
@@ -651,9 +651,7 @@ async function listConversationMessagesBatch(
         addMessage(message);
       }
       historyCursor = result.nextCursor ?? null;
-      if (!historyCursor) {
-        historyComplete = true;
-      }
+      historyComplete = !historyCursor;
       continue;
     }
 
@@ -662,38 +660,29 @@ async function listConversationMessagesBatch(
       repliesCursor = null;
     }
 
-    if (activeThreadTs) {
-      let result: SlackMessagesResult;
-      try {
-        result = await client.getReplies(conversationId, activeThreadTs, {
-          cursor: repliesCursor ?? undefined,
-          oldest,
-          limit: repliesPageLimit,
-        });
-      } catch (error) {
-        const proofError = slackAccessProofError(error);
-        if (!proofError) {
-          throw error;
-        }
-        repliesError = proofError;
-        break;
-      }
-      apiPagesRemaining -= 1;
-      for (const reply of result.messages) {
-        if (reply.ts === activeThreadTs) {
-          continue;
-        }
-        addMessage(reply);
-      }
-      repliesCursor = result.nextCursor ?? null;
-      if (!repliesCursor) {
-        completedThreadCount += 1;
-        activeThreadTs = null;
-      }
-      continue;
-    }
+    if (!activeThreadTs) break;
 
-    break;
+    const result = await fetchMessagePage(
+      client,
+      conversationId,
+      { cursor: repliesCursor ?? undefined, oldest, limit: repliesPageLimit },
+      activeThreadTs,
+    );
+    if (!("messages" in result)) {
+      repliesError = result;
+      break;
+    }
+    for (const reply of result.messages) {
+      if (reply.ts === activeThreadTs) {
+        continue;
+      }
+      addMessage(reply);
+    }
+    repliesCursor = result.nextCursor ?? null;
+    if (!repliesCursor) {
+      completedThreadCount += 1;
+      activeThreadTs = null;
+    }
   }
 
   const conversationPhase: SlackBackfillConversationPhase = !historyComplete
