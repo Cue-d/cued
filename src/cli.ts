@@ -2,6 +2,7 @@
 
 import { isDirectInvocation, isUnsupportedDaemonCommand, printJson } from "./cli-common.js";
 import { isDaemonConnectionUnavailable, sendDaemonRequest } from "./client.js";
+import { ensureCuedDirs } from "./core/config.js";
 import { decodeHealth, HEALTH_QUERY } from "./runtime/health.js";
 
 // Keep the two routine agent reads independent of the ORM, provider adapters and native helpers.
@@ -45,6 +46,13 @@ async function main(): Promise<void> {
     } finally {
       db.close();
     }
+    return;
+  }
+  // Projection starts a fresh process for each batch. Skip the daemon and provider imports.
+  if (command === "__projection-worker") {
+    const { runProjectionWorkerFromEnv } = await import("./runtime/projection/worker.js");
+    ensureCuedDirs();
+    await runProjectionWorkerFromEnv();
     return;
   }
   const { runCommand } = await import("./cli-commands.js");
