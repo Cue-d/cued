@@ -8,6 +8,22 @@ const DEFAULT_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 60_000;
 const signalLogger = createLogger("signal");
 
+// The persistent helper mostly waits for notifications. Keep its initial heap and JIT
+// small without limiting heap growth when a backlog arrives. Mixing collector flags
+// can prevent JVM startup, so leave any explicit launch options alone.
+function realtimeEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (
+    env.SIGNAL_CLI_OPTS != null ||
+    env.JAVA_OPTS ||
+    env.JAVA_TOOL_OPTIONS ||
+    env.JDK_JAVA_OPTIONS ||
+    env._JAVA_OPTIONS
+  ) {
+    return env;
+  }
+  return { ...env, SIGNAL_CLI_OPTS: "-Xms16m -XX:+UseSerialGC -XX:TieredStopAtLevel=1" };
+}
+
 export type SignalRealtimeState =
   | "connecting"
   | "connected"
@@ -210,7 +226,7 @@ export class SignalRealtimeSession implements SignalRealtimeSessionLike {
       ],
       {
         stdio: ["pipe", "pipe", "pipe"],
-        env: process.env,
+        env: realtimeEnvironment(process.env),
       },
     );
 
