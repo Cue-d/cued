@@ -50,7 +50,7 @@ import {
 } from "./raw-queries.js";
 import * as schema from "./schema.js";
 import { indexQueuedMessages, sweepQueuedConversation } from "./search-index-drain.js";
-import { openSqliteDatabase } from "./sqlite.js";
+import { configureWalWriter, openSqliteDatabase } from "./sqlite.js";
 import { StatusReadCache } from "./status-read-cache.js";
 
 const {
@@ -461,8 +461,7 @@ export class CuedDatabase {
     this.sqlite.exec(`PRAGMA busy_timeout = ${DEFAULT_SQLITE_BUSY_TIMEOUT_MS}`);
     this.sqlite.exec("PRAGMA foreign_keys = ON");
     if (!options.readonly) {
-      this.sqlite.exec("PRAGMA journal_mode = WAL");
-      this.sqlite.exec("PRAGMA synchronous = NORMAL");
+      configureWalWriter(this.sqlite);
     }
     this.db = drizzle(this.sqlite, { schema });
   }
