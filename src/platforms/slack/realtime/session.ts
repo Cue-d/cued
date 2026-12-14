@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface, type Interface as ReadLineInterface } from "node:readline";
 import { createLogger } from "../../../core/logging.js";
+import { type RealtimeCallbacks, RealtimeSupervisor } from "../../core/realtime-supervisor.js";
 import type { SlackConversation, SlackCredentials, SlackMessage, SlackUser } from "../types.js";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 20_000;
@@ -108,12 +109,9 @@ export interface SlackRealtimeSupervisorSessionInput {
   messageLimit?: number;
 }
 
-interface SlackRealtimeSupervisorOptions {
+interface SlackRealtimeSupervisorOptions extends RealtimeCallbacks<SlackRealtimeStatus> {
   createSession?: (input: SlackRealtimeSupervisorSessionInput) => SlackRealtimeSessionLike;
   onEvent?: (accountKey: string, event: SlackRealtimeEventEnvelope) => void;
-  onConnected?: (accountKey: string, status: SlackRealtimeStatus, reconnected: boolean) => void;
-  onDisconnected?: (accountKey: string, status: SlackRealtimeStatus) => void;
-  onStatusChange?: (accountKey: string, status: SlackRealtimeStatus) => void;
 }
 
 function now(): number {
@@ -417,98 +415,24 @@ export class SlackRealtimeSession implements SlackRealtimeSessionLike {
   }
 }
 
-type ManagedSlackSession = {
-  desired: SlackRealtimeSupervisorSessionInput;
-  session: SlackRealtimeSessionLike;
-};
-
-export class SlackRealtimeSupervisor {
-  private readonly createSession: (
-    input: SlackRealtimeSupervisorSessionInput,
-  ) => SlackRealtimeSessionLike;
-  private readonly onEvent?: SlackRealtimeSupervisorOptions["onEvent"];
-  private readonly onConnected?: SlackRealtimeSupervisorOptions["onConnected"];
-  private readonly onDisconnected?: SlackRealtimeSupervisorOptions["onDisconnected"];
-  private readonly onStatusChange?: SlackRealtimeSupervisorOptions["onStatusChange"];
-  private readonly sessions = new Map<string, ManagedSlackSession>();
-  private readonly degradedStatuses = new Map<string, SlackRealtimeStatus>();
-
+export class SlackRealtimeSupervisor extends RealtimeSupervisor<
+  SlackRealtimeSupervisorSessionInput,
+  SlackRealtimeStatus,
+  SlackRealtimeSessionLike
+> {
   constructor(options: SlackRealtimeSupervisorOptions = {}) {
-    this.onEvent = options.onEvent;
-    this.onConnected = options.onConnected;
-    this.onDisconnected = options.onDisconnected;
-    this.onStatusChange = options.onStatusChange;
-    this.createSession =
-      options.createSession ??
-      ((input) =>
-        new SlackRealtimeSession({
-          ...input,
-          onEvent: (accountKey, event) => this.onEvent?.(accountKey, event),
-          onConnected: (status, reconnected) =>
-            this.onConnected?.(input.accountKey, status, reconnected),
-          onDisconnected: (status) => this.onDisconnected?.(input.accountKey, status),
-          onStatusChange: (status) => {
-            this.degradedStatuses.delete(input.accountKey);
-            this.onStatusChange?.(input.accountKey, status);
-          },
-        }));
-  }
-
-  reconcile(
-    desiredInputs: SlackRealtimeSupervisorSessionInput[],
-    degradedInputs?: Array<Omit<SlackRealtimeStatus, "platform">>,
-  ): void {
-    const desiredByKey = new Map(desiredInputs.map((input) => [input.accountKey, input]));
-    for (const [accountKey, existing] of this.sessions) {
-      const desired = desiredByKey.get(accountKey);
-      if (!desired || !sameDesiredSession(existing.desired, desired)) {
-        existing.session.stop();
-        this.sessions.delete(accountKey);
-      }
-    }
-
-    for (const desired of desiredInputs) {
-      const existing = this.sessions.get(desired.accountKey);
-      if (existing) {
-        this.degradedStatuses.delete(desired.accountKey);
-        const status = existing.session.getStatus();
-        if (status.state === "stopped" || status.state === "degraded") {
-          existing.session.start();
-        }
-        continue;
-      }
-
-      const session = this.createSession(desired);
-      this.sessions.set(desired.accountKey, { desired, session });
-      session.start();
-    }
-
-    this.degradedStatuses.clear();
-    for (const degraded of degradedInputs ?? []) {
-      this.degradedStatuses.set(degraded.accountKey, {
-        platform: "slack",
-        ...degraded,
-      });
-    }
-  }
-
-  stopAll(): void {
-    for (const managed of this.sessions.values()) {
-      managed.session.stop();
-    }
-    this.sessions.clear();
-    this.degradedStatuses.clear();
-  }
-
-  getSession(accountKey: string): SlackRealtimeSessionLike | null {
-    return this.sessions.get(accountKey)?.session ?? null;
-  }
-
-  getStatuses(): SlackRealtimeStatus[] {
-    return [
-      ...[...this.sessions.values()].map((managed) => managed.session.getStatus()),
-      ...this.degradedStatuses.values(),
-    ].sort((left, right) => left.accountKey.localeCompare(right.accountKey));
+    super({
+      sameInput: sameDesiredSession,
+      degradedStatus: (status) => ({ platform: "slack", ...status }),
+      createSession:
+        options.createSession ??
+        ((input) =>
+          new SlackRealtimeSession({
+            ...input,
+            ...this.sessionCallbacks(input.accountKey, options),
+            onEvent: options.onEvent,
+          })),
+    });
   }
 }
 

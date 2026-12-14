@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface, type Interface as ReadLineInterface } from "node:readline";
 import { createLogger } from "../../../core/logging.js";
+import { type RealtimeCallbacks, RealtimeSupervisor } from "../../core/realtime-supervisor.js";
 import type {
   WhatsAppHelperCommand,
   WhatsAppHelperDownloadResult,
@@ -89,13 +90,10 @@ export interface WhatsAppRealtimeSupervisorSessionInput {
   storeDir: string;
 }
 
-interface WhatsAppRealtimeSupervisorOptions {
+interface WhatsAppRealtimeSupervisorOptions extends RealtimeCallbacks<WhatsAppRealtimeStatus> {
   recoverMissingSession?: () => Promise<void> | void;
   createSession?: (input: WhatsAppRealtimeSupervisorSessionInput) => WhatsAppRealtimeSessionLike;
   onEvent?: (accountKey: string, event: WhatsAppHelperEventEnvelope) => void;
-  onConnected?: (accountKey: string, status: WhatsAppRealtimeStatus, reconnected: boolean) => void;
-  onDisconnected?: (accountKey: string, status: WhatsAppRealtimeStatus) => void;
-  onStatusChange?: (accountKey: string, status: WhatsAppRealtimeStatus) => void;
 }
 
 function now(): number {
@@ -533,113 +531,46 @@ export class WhatsAppRealtimeSession implements WhatsAppRealtimeSessionLike {
   }
 }
 
-type ManagedSession = {
-  desired: WhatsAppRealtimeSupervisorSessionInput;
-  session: WhatsAppRealtimeSessionLike;
-};
-
-export class WhatsAppRealtimeSupervisor {
+export class WhatsAppRealtimeSupervisor extends RealtimeSupervisor<
+  WhatsAppRealtimeSupervisorSessionInput,
+  WhatsAppRealtimeStatus,
+  WhatsAppRealtimeSessionLike
+> {
   private readonly recoverMissingSession?: WhatsAppRealtimeSupervisorOptions["recoverMissingSession"];
-  private readonly createSession: (
-    input: WhatsAppRealtimeSupervisorSessionInput,
-  ) => WhatsAppRealtimeSessionLike;
-  private readonly onEvent?: WhatsAppRealtimeSupervisorOptions["onEvent"];
-  private readonly onConnected?: WhatsAppRealtimeSupervisorOptions["onConnected"];
-  private readonly onDisconnected?: WhatsAppRealtimeSupervisorOptions["onDisconnected"];
-  private readonly onStatusChange?: WhatsAppRealtimeSupervisorOptions["onStatusChange"];
-  private readonly sessions = new Map<string, ManagedSession>();
-  private readonly degradedStatuses = new Map<string, WhatsAppRealtimeStatus>();
+  private stopGeneration = 0;
   private readonly waiters = new Map<
     string,
     Array<{ resolve: (session: WhatsAppRealtimeSessionLike | null) => void; timer: NodeJS.Timeout }>
   >();
 
   constructor(options: WhatsAppRealtimeSupervisorOptions = {}) {
+    super({
+      sameInput: sameDesiredSession,
+      degradedStatus: (status) => ({ platform: "whatsapp", ...status }),
+      onRemoved: (accountKey) => this.resolveWaiters(accountKey, null),
+      createSession:
+        options.createSession ??
+        ((input) =>
+          new WhatsAppRealtimeSession({
+            accountKey: input.accountKey,
+            helperPath: input.helperPath,
+            storeDir: input.storeDir,
+            ...this.sessionCallbacks(input.accountKey, options),
+            onEvent: options.onEvent,
+            onConnected: (status, reconnected) => {
+              this.resolveWaiters(input.accountKey, this.getSession(input.accountKey));
+              options.onConnected?.(input.accountKey, status, reconnected);
+            },
+          })),
+    });
     this.recoverMissingSession = options.recoverMissingSession;
-    this.onEvent = options.onEvent;
-    this.onConnected = options.onConnected;
-    this.onDisconnected = options.onDisconnected;
-    this.onStatusChange = options.onStatusChange;
-    this.createSession =
-      options.createSession ??
-      ((input) =>
-        new WhatsAppRealtimeSession({
-          accountKey: input.accountKey,
-          helperPath: input.helperPath,
-          storeDir: input.storeDir,
-          onEvent: (accountKey, event) => this.onEvent?.(accountKey, event),
-          onConnected: (status, reconnected) => {
-            this.resolveWaiters(
-              input.accountKey,
-              this.sessions.get(input.accountKey)?.session ?? null,
-            );
-            this.onConnected?.(input.accountKey, status, reconnected);
-          },
-          onDisconnected: (status) => this.onDisconnected?.(input.accountKey, status),
-          onStatusChange: (status) => {
-            this.degradedStatuses.delete(input.accountKey);
-            this.onStatusChange?.(input.accountKey, status);
-          },
-        }));
   }
 
-  reconcile(
-    desiredInputs: WhatsAppRealtimeSupervisorSessionInput[],
-    degradedInputs?: Array<Omit<WhatsAppRealtimeStatus, "platform">>,
-  ): void {
-    const desiredByKey = new Map(desiredInputs.map((input) => [input.accountKey, input]));
-    for (const [accountKey, existing] of this.sessions) {
-      const desired = desiredByKey.get(accountKey);
-      if (!desired || !inputsEqual(existing.desired, desired)) {
-        existing.session.stop();
-        this.sessions.delete(accountKey);
-        this.resolveWaiters(accountKey, null);
-      }
-    }
-
-    for (const desired of desiredInputs) {
-      const existing = this.sessions.get(desired.accountKey);
-      if (existing) {
-        this.degradedStatuses.delete(desired.accountKey);
-        const status = existing.session.getStatus();
-        if (status.state === "stopped" || status.state === "degraded") {
-          existing.session.start();
-        }
-        continue;
-      }
-
-      const session = this.createSession(desired);
-      this.sessions.set(desired.accountKey, { desired, session });
-      session.start();
-    }
-
-    this.degradedStatuses.clear();
-    for (const degraded of degradedInputs ?? []) {
-      this.degradedStatuses.set(degraded.accountKey, {
-        platform: "whatsapp",
-        ...degraded,
-      });
-    }
-  }
-
-  stopAll(): void {
-    for (const [accountKey, managed] of this.sessions) {
-      managed.session.stop();
-      this.resolveWaiters(accountKey, null);
-    }
-    this.sessions.clear();
-    this.degradedStatuses.clear();
-  }
-
-  getSession(accountKey: string): WhatsAppRealtimeSessionLike | null {
-    return this.sessions.get(accountKey)?.session ?? null;
-  }
-
-  getStatuses(): WhatsAppRealtimeStatus[] {
-    return [
-      ...[...this.sessions.values()].map((managed) => managed.session.getStatus()),
-      ...this.degradedStatuses.values(),
-    ].sort((left, right) => left.accountKey.localeCompare(right.accountKey));
+  override stopAll(): void {
+    this.stopGeneration++;
+    super.stopAll();
+    // A failed startup probe can leave connection waits without a session.
+    for (const key of this.waiters.keys()) this.resolveWaiters(key, null);
   }
 
   async waitForConnected(
@@ -648,7 +579,9 @@ export class WhatsAppRealtimeSupervisor {
   ): Promise<WhatsAppRealtimeSessionLike | null> {
     // A transient startup status failure may have prevented session creation.
     if (!this.getSession(accountKey)) {
+      const generation = this.stopGeneration;
       await this.recoverMissingSession?.();
+      if (generation !== this.stopGeneration) return null;
     }
     const existing = this.getSession(accountKey);
     if (existing?.isConnected()) {
@@ -658,14 +591,9 @@ export class WhatsAppRealtimeSupervisor {
     return await new Promise((resolve) => {
       const timer = setTimeout(() => {
         const waiters = this.waiters.get(accountKey);
-        if (!waiters) {
-          resolve(null);
-          return;
-        }
-        this.waiters.set(
-          accountKey,
-          waiters.filter((waiter) => waiter.timer !== timer),
-        );
+        const remaining = waiters?.filter((waiter) => waiter.timer !== timer);
+        if (remaining?.length) this.waiters.set(accountKey, remaining);
+        else this.waiters.delete(accountKey);
         resolve(null);
       }, timeoutMs);
 
@@ -689,7 +617,7 @@ export class WhatsAppRealtimeSupervisor {
   }
 }
 
-function inputsEqual(
+function sameDesiredSession(
   left: WhatsAppRealtimeSupervisorSessionInput,
   right: WhatsAppRealtimeSupervisorSessionInput,
 ): boolean {

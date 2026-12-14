@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DiscordApiClient } from "../api/client.js";
 import { DiscordApiError } from "../api/client.js";
-import { DiscordRealtimeSession } from "./session.js";
+import { DiscordRealtimeSession, DiscordRealtimeSupervisor } from "./session.js";
 
 describe("discord realtime", () => {
   afterEach(() => {
@@ -254,5 +254,40 @@ describe("discord realtime", () => {
     });
 
     session.stop();
+  });
+});
+
+describe("DiscordRealtimeSupervisor", () => {
+  it("reuses active sessions, restarts inactive ones, and replaces changed credentials", () => {
+    const input = { accountKey: "main", credentials: { token: "first" } };
+    const status = new DiscordRealtimeSession(input).getStatus();
+    const createSession = vi.fn(() => ({
+      start: vi.fn(),
+      stop: vi.fn(),
+      getStatus: () => status,
+    }));
+    const supervisor = new DiscordRealtimeSupervisor({ createSession });
+    supervisor.reconcile([input]);
+    const first = supervisor.getSession("main");
+
+    status.state = "connected";
+    supervisor.reconcile([{ ...input, dmPollIntervalMs: 45_000 }]);
+    status.state = "reconnecting";
+    supervisor.reconcile([input]);
+    expect(first?.start).toHaveBeenCalledTimes(1);
+
+    status.state = "degraded";
+    supervisor.reconcile([input]);
+    status.state = "stopped";
+    supervisor.reconcile([input]);
+    expect(first?.start).toHaveBeenCalledTimes(3);
+    expect(createSession).toHaveBeenCalledTimes(1);
+
+    supervisor.reconcile([{ ...input, credentials: { token: "replacement" } }]);
+    expect(first?.stop).toHaveBeenCalledOnce();
+    expect(supervisor.getSession("main")).not.toBe(first);
+    expect(createSession).toHaveBeenCalledTimes(2);
+    supervisor.stopAll();
+    expect(supervisor.getStatuses()).toEqual([]);
   });
 });
