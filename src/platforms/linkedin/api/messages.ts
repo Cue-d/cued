@@ -3,21 +3,17 @@ import { PAGINATION_DEFAULTS } from "./constants.js";
 import { linkedInEncode, newMessagingGraphQLRequest } from "./request.js";
 import type { AttributedText, Message, PagingMetadata } from "./types.js";
 
+interface MessagePage {
+  elements: RawMessage[];
+  paging?: PagingMetadata & { prevCursor?: string | null };
+}
+
 interface MessagesGraphQLResponse {
+  errors?: unknown[];
   data?: {
-    messengerMessagesByConversation?: {
-      elements: RawMessage[];
-      paging?: { start?: number; count?: number; total?: number };
-    };
-    messengerMessagesBySyncToken?: {
-      elements: RawMessage[];
-      metadata?: { newSyncToken?: string };
-      paging?: { start?: number; count?: number; total?: number };
-    };
-    messengerMessagesByAnchorTimestamp?: {
-      elements: RawMessage[];
-      paging?: { start?: number; count?: number; total?: number };
-    };
+    messengerMessagesByConversation?: MessagePage;
+    messengerMessagesBySyncToken?: MessagePage;
+    messengerMessagesByAnchorTimestamp?: MessagePage;
   };
 }
 
@@ -111,26 +107,23 @@ function parseRawMessage(raw: RawMessage, conversationURN: string): Message {
   };
 }
 
-function parsePagingMetadata(paging?: {
-  start?: number;
-  count?: number;
-  total?: number;
-}): PagingMetadata | undefined {
-  return paging
-    ? {
-        start: paging.start,
-        count: paging.count,
-        total: paging.total,
-      }
-    : undefined;
-}
-
-function getMessagesPayload(response: MessagesGraphQLResponse) {
-  return (
+function parseMessages(response: MessagesGraphQLResponse, conversationURN: string): MessagesResult {
+  const page =
     response.data?.messengerMessagesByConversation ??
     response.data?.messengerMessagesBySyncToken ??
-    response.data?.messengerMessagesByAnchorTimestamp
-  );
+    response.data?.messengerMessagesByAnchorTimestamp;
+  // A failed or partial GraphQL response is not proof that the thread is exhausted.
+  if (response.errors?.length || !Array.isArray(page?.elements)) {
+    throw new Error("LinkedIn returned an incomplete message page");
+  }
+  const { paging } = page;
+  return {
+    messages: page.elements.map((message) => parseRawMessage(message, conversationURN)),
+    metadata: paging
+      ? { start: paging.start, count: paging.count, total: paging.total }
+      : undefined,
+    prevCursor: typeof paging?.prevCursor === "string" ? paging.prevCursor : null,
+  };
 }
 
 export async function getMessages(
@@ -147,15 +140,7 @@ export async function getMessages(
     client.requestOptions,
   ).doJSON<MessagesGraphQLResponse>();
 
-  const data = getMessagesPayload(response);
-  return {
-    messages: (data?.elements ?? []).map((message) => parseRawMessage(message, conversationURN)),
-    metadata: parsePagingMetadata(data?.paging),
-    prevCursor:
-      data?.paging && "prevCursor" in data.paging && typeof data.paging.prevCursor === "string"
-        ? data.paging.prevCursor
-        : null,
-  };
+  return parseMessages(response, conversationURN);
 }
 
 export async function getMessagesWithPrevCursor(
@@ -175,15 +160,7 @@ export async function getMessagesWithPrevCursor(
     client.requestOptions,
   ).doJSON<MessagesGraphQLResponse>();
 
-  const data = getMessagesPayload(response);
-  return {
-    messages: (data?.elements ?? []).map((message) => parseRawMessage(message, conversationURN)),
-    metadata: parsePagingMetadata(data?.paging),
-    prevCursor:
-      data?.paging && "prevCursor" in data.paging && typeof data.paging.prevCursor === "string"
-        ? data.paging.prevCursor
-        : null,
-  };
+  return parseMessages(response, conversationURN);
 }
 
 export async function getMessagesBefore(
@@ -204,13 +181,5 @@ export async function getMessagesBefore(
     client.requestOptions,
   ).doJSON<MessagesGraphQLResponse>();
 
-  const data = getMessagesPayload(response);
-  return {
-    messages: (data?.elements ?? []).map((message) => parseRawMessage(message, conversationURN)),
-    metadata: parsePagingMetadata(data?.paging),
-    prevCursor:
-      data?.paging && "prevCursor" in data.paging && typeof data.paging.prevCursor === "string"
-        ? data.paging.prevCursor
-        : null,
-  };
+  return parseMessages(response, conversationURN);
 }

@@ -1,4 +1,5 @@
 import { safeParseJsonRecord } from "../../db/codecs.js";
+import { normalizeConversationUrn } from "../linkedin/sync/events.js";
 import type { AdapterPlatform } from "./types.js";
 
 export type AdapterInvocationProofRow = {
@@ -79,9 +80,18 @@ export function selectAdapterInvocationProofs(input: {
   }
 
   if (input.platform === "linkedin") {
-    const activeConversationId = normalizeLinkedInConversationScopeKey(
-      getStringPath(input.sourceCursor, ["scan", "activeConversation", "entityURN"]),
-    );
+    const scan = getPath(input.sourceCursor, ["scan"]);
+    const conversations = [getPath(scan, ["activeConversation"])];
+    // Incremental scans fetch threads concurrently. Every unfinished thread has a cursor.
+    const pending = getPath(scan, ["pendingConversations"]);
+    if (getPath(scan, ["mode"]) === "incremental" && Array.isArray(pending)) {
+      conversations.push(...pending);
+    }
+    const scopeKeys = new Set<string>();
+    for (const conversation of conversations) {
+      const urn = getStringPath(conversation, ["entityURN"]);
+      if (urn) scopeKeys.add(normalizeConversationUrn(urn));
+    }
     return input.proofs.filter((proof) => {
       if (
         proof.scope_kind === "account" &&
@@ -93,7 +103,8 @@ export function selectAdapterInvocationProofs(input: {
       return (
         proof.scope_kind === "conversation" &&
         proof.proof_kind === "messages" &&
-        proof.scope_key === activeConversationId
+        proof.status === "running" &&
+        scopeKeys.has(proof.scope_key)
       );
     });
   }
@@ -142,7 +153,7 @@ function parseOptionalJsonEnv(value: string | undefined): unknown {
   return value ? JSON.parse(value) : undefined;
 }
 
-function getStringPath(value: unknown, path: string[]): string | null {
+function getPath(value: unknown, path: string[]): unknown {
   let cursor = value;
   for (const segment of path) {
     if (!cursor || typeof cursor !== "object") {
@@ -150,14 +161,10 @@ function getStringPath(value: unknown, path: string[]): string | null {
     }
     cursor = (cursor as Record<string, unknown>)[segment];
   }
-  return typeof cursor === "string" && cursor.length > 0 ? cursor : null;
+  return cursor;
 }
 
-function normalizeLinkedInConversationScopeKey(value: string | null): string | null {
-  return value
-    ? value
-        .replace(/^urn:li:fsd_conversation:/, "urn:li:fs_conversation:")
-        .replace(/^urn:li:msg_conversation:/, "urn:li:fs_conversation:")
-        .replace(/^urn:li:messagingThread:/, "urn:li:fs_conversation:")
-    : null;
+function getStringPath(value: unknown, path: string[]): string | null {
+  const cursor = getPath(value, path);
+  return typeof cursor === "string" && cursor.length > 0 ? cursor : null;
 }

@@ -116,6 +116,19 @@ describe("adapter invocation env", () => {
         },
       }),
     ).toEqual([proofs[0], proofs[1]]);
+    expect(
+      selectAdapterInvocationProofs({
+        platform: "linkedin",
+        proofs,
+        sourceCursor: {
+          scan: {
+            mode: "incremental",
+            activeConversation: { entityURN: "urn:li:fsd_conversation:CONV_LONG" },
+            pendingConversations: [{ entityURN: "urn:li:msg_conversation:OTHER" }],
+          },
+        },
+      }),
+    ).toEqual([proofs[0], proofs[1], proofs[2]]);
   });
 });
 

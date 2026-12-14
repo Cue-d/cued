@@ -32,7 +32,9 @@ import {
 const INCREMENTAL_BUFFER_MS = 5 * 60 * 1000;
 const MAX_CONNECTION_PAGES = Number(process.env.CUED_LINKEDIN_CONNECTION_PAGES ?? "25");
 const MAX_CONVERSATION_PAGES = Number(process.env.CUED_LINKEDIN_CONVERSATION_PAGES ?? "50");
-const MAX_MESSAGE_PAGES = Number(process.env.CUED_LINKEDIN_MESSAGE_PAGES ?? "10");
+const messagePageLimit = Number(process.env.CUED_LINKEDIN_MESSAGE_PAGES);
+const MAX_MESSAGE_PAGES =
+  Number.isSafeInteger(messagePageLimit) && messagePageLimit > 0 ? messagePageLimit : 10;
 const DEFAULT_LINKEDIN_FETCH_CONCURRENCY = Number(
   process.env.CUED_LINKEDIN_FETCH_CONCURRENCY ?? "3",
 );
@@ -64,14 +66,16 @@ type ProjectedReactionLookup = (
 interface LinkedInMessageResumeCursor {
   prevCursor?: string | null;
   oldestDeliveredAt?: number | null;
+  stalled?: boolean;
   oldestMessageAt?: number | null;
   newestMessageAt?: number | null;
   messageCount?: number;
   reason?: string;
 }
 
-interface LinkedInFullScanCursor {
-  mode: "full";
+interface LinkedInScanCursor {
+  mode: "full" | "incremental";
+  pendingSyncToken?: string;
   startedAt: number;
   conversationCursor?: string | null;
   oldestLastActivity?: number | null;
@@ -84,11 +88,11 @@ interface LinkedInSourceCursor {
   lastSyncAt?: number;
   syncToken?: string | null;
   userEntityUrn?: string;
-  scan?: LinkedInFullScanCursor;
+  scan?: LinkedInScanCursor;
 }
 
 type LinkedInSyncProofState = {
-  discoveryScan: LinkedInFullScanCursor | null;
+  discoveryScan: LinkedInScanCursor | null;
   messageCursors: Map<string, LinkedInMessageResumeCursor>;
 };
 
@@ -166,6 +170,7 @@ function parseLinkedInMessageResumeCursor(raw: unknown): LinkedInMessageResumeCu
       typeof value.prevCursor === "string" || value.prevCursor === null
         ? value.prevCursor
         : undefined,
+    stalled: value.stalled === true,
     oldestDeliveredAt:
       typeof value.oldestDeliveredAt === "number" || value.oldestDeliveredAt === null
         ? value.oldestDeliveredAt
@@ -183,17 +188,22 @@ function parseLinkedInMessageResumeCursor(raw: unknown): LinkedInMessageResumeCu
   };
 }
 
-function parseLinkedInFullScanCursor(raw: unknown): LinkedInFullScanCursor | undefined {
+function parseLinkedInScanCursor(raw: unknown): LinkedInScanCursor | undefined {
   if (!raw || typeof raw !== "object") {
     return undefined;
   }
   const parsed = raw as Record<string, unknown>;
-  if (parsed.mode !== "full" || typeof parsed.startedAt !== "number") {
+  if (
+    (parsed.mode !== "full" && parsed.mode !== "incremental") ||
+    typeof parsed.startedAt !== "number"
+  ) {
     return undefined;
   }
   const activeMessageCursor = parseLinkedInMessageResumeCursor(parsed.activeMessageCursor);
   return {
-    mode: "full",
+    mode: parsed.mode,
+    pendingSyncToken:
+      typeof parsed.pendingSyncToken === "string" ? parsed.pendingSyncToken : undefined,
     startedAt: parsed.startedAt,
     conversationCursor:
       typeof parsed.conversationCursor === "string" || parsed.conversationCursor === null
@@ -218,7 +228,7 @@ function parseLinkedInSourceCursor(raw: unknown): LinkedInSourceCursor | undefin
   }
 
   const value = raw as Record<string, unknown>;
-  const scan = parseLinkedInFullScanCursor(value.scan);
+  const scan = parseLinkedInScanCursor(value.scan);
 
   return {
     lastSyncAt: typeof value.lastSyncAt === "number" ? value.lastSyncAt : undefined,
@@ -255,7 +265,7 @@ function parseLinkedInSyncProofState(raw: unknown, accountKey: string): LinkedIn
       continue;
     }
     if (scopeKind === "account" && scopeKey === accountKey && proofKind === "discovery") {
-      state.discoveryScan = parseLinkedInFullScanCursor(proof.resumeCursor) ?? null;
+      state.discoveryScan = parseLinkedInScanCursor(proof.resumeCursor) ?? null;
       continue;
     }
     if (scopeKind === "conversation" && typeof scopeKey === "string" && proofKind === "messages") {
@@ -361,13 +371,12 @@ async function listConnections(
 async function listConversations(
   client: LinkedInClientLike,
   syncToken: string | null,
-  resumeScan?: LinkedInFullScanCursor,
+  resumeScan: LinkedInScanCursor,
 ): Promise<{
   conversations: Conversation[];
   removedConversationURNs: string[];
   syncToken: string | null;
-  complete: boolean;
-  resumeScan: LinkedInFullScanCursor | null;
+  continuation: Pick<LinkedInScanCursor, "conversationCursor" | "oldestLastActivity"> | null;
 }> {
   if (syncToken) {
     const incremental = await client.getConversations(syncToken);
@@ -375,35 +384,34 @@ async function listConversations(
       conversations: incremental.conversations,
       removedConversationURNs: incremental.deletedConversationURNs ?? [],
       syncToken: incremental.syncToken ?? syncToken,
-      complete: true,
-      resumeScan: null,
+      continuation: null,
     };
   }
 
   const pendingConversations = [
-    ...(resumeScan?.activeConversation ? [resumeScan.activeConversation] : []),
-    ...(resumeScan?.pendingConversations ?? []),
+    ...(resumeScan.activeConversation ? [resumeScan.activeConversation] : []),
+    ...(resumeScan.pendingConversations ?? []),
   ];
   if (pendingConversations.length > 0) {
     return {
       conversations: pendingConversations,
       removedConversationURNs: [],
       syncToken: null,
-      complete: false,
-      resumeScan: {
-        mode: "full",
-        startedAt: resumeScan?.startedAt ?? now(),
-        conversationCursor: resumeScan?.conversationCursor ?? null,
-        oldestLastActivity: resumeScan?.oldestLastActivity ?? null,
-      },
+      continuation:
+        resumeScan.conversationCursor || typeof resumeScan.oldestLastActivity === "number"
+          ? {
+              conversationCursor: resumeScan.conversationCursor,
+              oldestLastActivity: resumeScan.oldestLastActivity,
+            }
+          : null,
     };
   }
 
   const seen = new Map<string, Conversation>();
   const firstPage =
-    resumeScan?.conversationCursor && client.getConversationsWithCursor
+    resumeScan.conversationCursor && client.getConversationsWithCursor
       ? await client.getConversationsWithCursor(resumeScan.conversationCursor)
-      : typeof resumeScan?.oldestLastActivity === "number"
+      : typeof resumeScan.oldestLastActivity === "number"
         ? await client.getConversationsBefore(resumeScan.oldestLastActivity - 1)
         : await client.getConversations();
   for (const conversation of firstPage.conversations) {
@@ -455,12 +463,9 @@ async function listConversations(
     conversations: [...seen.values()],
     removedConversationURNs: firstPage.deletedConversationURNs ?? [],
     syncToken: firstPage.syncToken ?? null,
-    complete,
-    resumeScan: complete
+    continuation: complete
       ? null
       : {
-          mode: "full",
-          startedAt: resumeScan?.startedAt ?? now(),
           conversationCursor: nextCursor,
           oldestLastActivity: Number.isFinite(oldestLastActivity) ? oldestLastActivity : null,
         },
@@ -475,7 +480,8 @@ async function listMessagesForConversation(
   resumeCursor?: LinkedInMessageResumeCursor | null,
 ): Promise<LinkedInMessageBatchResult> {
   const seen = new Map<string, Message>();
-  if (!resumeCursor) {
+  const startFromLatest = !resumeCursor || (incremental && !resumeCursor.prevCursor);
+  if (startFromLatest) {
     for (const message of conversation.messages?.elements ?? []) {
       if (message.entityURN) {
         seen.set(message.entityURN, message);
@@ -484,115 +490,78 @@ async function listMessagesForConversation(
   }
 
   let prevCursor = resumeCursor?.prevCursor ?? null;
-  let oldestDeliveredAt =
-    typeof resumeCursor?.oldestDeliveredAt === "number"
-      ? resumeCursor.oldestDeliveredAt
-      : Number.POSITIVE_INFINITY;
-  let pageCount = 0;
-  let reachedEnd = false;
-
-  if (!resumeCursor) {
-    let latest: MessagesResult;
-    try {
-      latest = await client.getMessages(conversation.entityURN);
-    } catch (error) {
-      if (isLinkedInLegacyPaginationError(error)) {
-        return buildMessageBatchResult({
-          messages: [...seen.values()]
-            .filter((message) => message.entityURN)
-            .filter((message) => !incremental || message.deliveredAt >= oldestMs)
-            .sort((left, right) => left.deliveredAt - right.deliveredAt),
-          complete: false,
-          resumeCursor: null,
-          previousCursor: resumeCursor,
-          error: {
-            code: "legacy_pagination_400",
-            message: error.message,
-          },
-        });
-      }
-      throw error;
-    }
-    pageCount += 1;
-    for (const message of latest.messages) {
-      if (message.entityURN) {
-        seen.set(message.entityURN, message);
-      }
-    }
-    prevCursor = latest.prevCursor ?? null;
-    if (latest.messages.length > 0) {
-      oldestDeliveredAt = Math.min(
-        ...latest.messages.map((message) => message.deliveredAt).filter(Number.isFinite),
-      );
-    } else if (!prevCursor) {
-      oldestDeliveredAt = oldestMs;
-      reachedEnd = true;
-    }
-  }
-
-  while (
-    !incremental &&
-    pageCount < MAX_MESSAGE_PAGES &&
-    ((prevCursor && prevCursor.length > 0) ||
-      (Number.isFinite(oldestDeliveredAt) && oldestDeliveredAt > oldestMs))
-  ) {
+  const previousOldest = resumeCursor?.oldestDeliveredAt ?? Number.POSITIVE_INFINITY;
+  let oldestDeliveredAt = previousOldest;
+  // Incremental reads follow explicit cursors only until the overlap window is covered.
+  // Full history also uses the timestamp fallback for legacy threads without cursors.
+  const cursors = new Set<string>();
+  let hasMore = true;
+  let error: { code: string; message: string } | undefined;
+  for (let count = 0; count < MAX_MESSAGE_PAGES && hasMore; count++) {
     let page: MessagesResult;
     try {
-      page = prevCursor
-        ? await client.getMessagesWithPrevCursor(conversation.entityURN, prevCursor)
-        : await client.getMessagesBefore(conversation.entityURN, oldestDeliveredAt - 1);
-    } catch (error) {
-      if (isLinkedInLegacyPaginationError(error)) {
+      if (count === 0 && startFromLatest) {
+        page = await client.getMessages(conversation.entityURN);
+      } else if (prevCursor) {
+        cursors.add(prevCursor);
+        page = await client.getMessagesWithPrevCursor(conversation.entityURN, prevCursor);
+      } else {
+        page = await client.getMessagesBefore(conversation.entityURN, oldestDeliveredAt - 1);
+      }
+    } catch (cause) {
+      if (!isLinkedInLegacyPaginationError(cause)) throw cause;
+      if (incremental) {
+        // A saved cursor can expire between runs. Replay this thread once from the latest
+        // page, keeping the original cutoff and token until catch-up succeeds.
+        if (count !== 0 || !resumeCursor?.prevCursor || resumeCursor.reason === "expired_cursor")
+          throw cause;
         return buildMessageBatchResult({
-          messages: [...seen.values()]
-            .filter((message) => message.entityURN)
-            .filter((message) => !incremental || message.deliveredAt >= oldestMs)
-            .sort((left, right) => left.deliveredAt - right.deliveredAt),
+          messages: [],
           complete: false,
-          resumeCursor: null,
-          previousCursor: resumeCursor,
-          error: {
-            code: "legacy_pagination_400",
-            message: error.message,
-          },
+          resumeCursor: { reason: "expired_cursor" },
         });
       }
-      throw error;
-    }
-    if (page.messages.length === 0) {
-      reachedEnd = true;
+      error = { code: "legacy_pagination_400", message: cause.message };
+      hasMore = false;
       break;
     }
     for (const message of page.messages) {
-      if (message.entityURN) {
-        seen.set(message.entityURN, message);
+      if (message.entityURN) seen.set(message.entityURN, message);
+      if (Number.isFinite(message.deliveredAt) && message.deliveredAt > 0) {
+        oldestDeliveredAt = Math.min(oldestDeliveredAt, message.deliveredAt);
       }
     }
     prevCursor = page.prevCursor ?? null;
-    oldestDeliveredAt = Math.min(
-      oldestDeliveredAt,
-      ...page.messages.map((message) => message.deliveredAt).filter(Number.isFinite),
-    );
-    pageCount += 1;
+    hasMore = incremental
+      ? Boolean(prevCursor) && oldestDeliveredAt >= oldestMs
+      : Boolean(prevCursor) ||
+        (page.messages.length > 0 &&
+          Number.isFinite(oldestDeliveredAt) &&
+          oldestDeliveredAt > oldestMs);
+    if (hasMore && prevCursor && cursors.has(prevCursor)) {
+      throw new Error("LinkedIn message cursor did not advance");
+    }
   }
-
-  const hasMore =
-    !incremental &&
-    !reachedEnd &&
-    ((prevCursor && prevCursor.length > 0) ||
-      (Number.isFinite(oldestDeliveredAt) && oldestDeliveredAt > oldestMs));
+  // A cursor cycle can span multiple worker invocations. Tolerate one batch of
+  // empty or overlapping pages, then fail without advancing the checkpoint.
+  const stalled = hasMore && oldestDeliveredAt === previousOldest;
+  if (stalled && resumeCursor?.stalled) {
+    throw new Error("LinkedIn message pagination stopped making progress");
+  }
   const messages = [...seen.values()]
     .filter((message) => message.entityURN)
     .filter((message) => !incremental || message.deliveredAt >= oldestMs)
     .sort((left, right) => left.deliveredAt - right.deliveredAt);
   return buildMessageBatchResult({
     messages,
-    complete: !hasMore,
+    complete: !hasMore && !error,
+    error,
     resumeCursor: hasMore
       ? {
           prevCursor,
           oldestDeliveredAt: Number.isFinite(oldestDeliveredAt) ? oldestDeliveredAt : null,
-          reason: "page_budget_exhausted",
+          reason: resumeCursor?.reason ?? "page_budget_exhausted",
+          stalled,
         }
       : null,
     previousCursor: resumeCursor,
@@ -635,7 +604,7 @@ function buildMessageBatchResult(input: {
   complete: boolean;
   resumeCursor: Pick<
     LinkedInMessageResumeCursor,
-    "prevCursor" | "oldestDeliveredAt" | "reason"
+    "prevCursor" | "oldestDeliveredAt" | "reason" | "stalled"
   > | null;
   previousCursor?: LinkedInMessageResumeCursor | null;
   error?: unknown;
@@ -711,7 +680,7 @@ function buildLinkedInDiscoveryProof(input: {
   runStartedAt: number;
   syncMode: "full" | "incremental";
   complete: boolean;
-  resumeScan: LinkedInFullScanCursor | null;
+  resumeScan: LinkedInScanCursor | null;
   conversationCount: number;
   syncToken: string | null;
 }): SyncProofInput {
@@ -850,7 +819,7 @@ export async function buildLinkedInSyncBundle(options?: {
   const accountKey = options?.accountKey ?? process.env.CUED_ACCOUNT_KEY ?? "default";
   const savedCursor = parseLinkedInSourceCursor(options?.sourceCursor);
   const syncProofState = parseLinkedInSyncProofState(options?.syncProofs, accountKey);
-  const resumeScan = syncProofState.discoveryScan ?? savedCursor?.scan;
+  const resumeScan = savedCursor?.scan ?? syncProofState.discoveryScan;
   const previousLastSyncAt =
     typeof options?.lastSyncAt === "number" ? options.lastSyncAt : savedCursor?.lastSyncAt;
   const savedSyncToken =
@@ -873,21 +842,14 @@ export async function buildLinkedInSyncBundle(options?: {
   try {
     const observedBase = now();
     const cutoffMs = incrementalOldestMs(previousLastSyncAt);
-    const incremental = Boolean(!resumeScan && (previousLastSyncAt || savedSyncToken));
-    const syncMode = incremental ? "incremental" : "full";
-    const scan: LinkedInFullScanCursor | undefined =
-      !incremental && resumeScan
-        ? resumeScan
-        : !incremental
-          ? {
-              mode: "full",
-              startedAt: observedBase,
-            }
-          : undefined;
+    const syncMode =
+      resumeScan?.mode ?? (previousLastSyncAt || savedSyncToken ? "incremental" : "full");
+    const incremental = syncMode === "incremental";
+    const scan: LinkedInScanCursor = resumeScan ?? { mode: syncMode, startedAt: observedBase };
     const fetchConcurrency = getLinkedInFetchConcurrency();
     const [selfEntityUrn, conversationResult, connections] = await Promise.all([
       client.fetchSelf(),
-      listConversations(client, incremental ? savedSyncToken : null, scan),
+      listConversations(client, incremental && !resumeScan ? savedSyncToken : null, scan),
       listConnections(client, incremental),
     ]);
     const userEntityUrn = normalizeMemberUrn(selfEntityUrn);
@@ -960,7 +922,7 @@ export async function buildLinkedInSyncBundle(options?: {
     }
 
     const proofs: SyncProofInput[] = [];
-    let stoppedAtConversationIndex: number | null = null;
+    const pendingConversations: Conversation[] = [];
 
     const ingestConversation = async (
       conversation: Conversation,
@@ -1029,7 +991,7 @@ export async function buildLinkedInSyncBundle(options?: {
           coverage: messageResult.coverage,
           messageCount: messageResult.messageCount,
           observedAt: observedBase,
-          runStartedAt: scan?.startedAt ?? observedBase,
+          runStartedAt: scan.startedAt,
           syncMode,
           complete: messageResult.complete,
           resumeCursor: messageResult.resumeCursor,
@@ -1044,18 +1006,27 @@ export async function buildLinkedInSyncBundle(options?: {
         fetchConcurrency,
         async (conversation) => ({
           conversation,
-          result: await listMessagesForConversation(client, conversation, cutoffMs, true),
+          result: await listMessagesForConversation(
+            client,
+            conversation,
+            cutoffMs,
+            true,
+            resumeScan
+              ? syncProofState.messageCursors.get(normalizeConversationUrn(conversation.entityURN))
+              : null,
+          ),
         }),
       );
 
       for (const { conversation, result } of conversationMessages) {
         await ingestConversation(conversation, result.messages, result);
+        if (!result.complete) pendingConversations.push({ ...conversation, messages: undefined });
       }
     } else {
       for (const [index, conversation] of validConversations.entries()) {
         const conversationKey = normalizeConversationUrn(conversation.entityURN);
         const resumeCursor =
-          scan?.activeConversation?.entityURN === conversation.entityURN
+          scan.activeConversation?.entityURN === conversation.entityURN
             ? (syncProofState.messageCursors.get(conversationKey) ?? scan.activeMessageCursor)
             : null;
         const result = await listMessagesForConversation(
@@ -1067,48 +1038,39 @@ export async function buildLinkedInSyncBundle(options?: {
         );
         await ingestConversation(conversation, result.messages, result);
         if (!result.complete && !result.error) {
-          stoppedAtConversationIndex = index;
+          pendingConversations.push(...validConversations.slice(index));
           break;
         }
       }
     }
 
-    const stoppedConversation =
-      stoppedAtConversationIndex == null ? null : validConversations[stoppedAtConversationIndex];
-    const pendingConversations =
-      stoppedAtConversationIndex == null
-        ? []
-        : validConversations.slice(stoppedAtConversationIndex + 1);
-    const hasMoreConversationPages = Boolean(
-      conversationResult.resumeScan?.conversationCursor ||
-        typeof conversationResult.resumeScan?.oldestLastActivity === "number",
-    );
-    const hasMore =
-      !incremental &&
-      (Boolean(stoppedConversation) || hasMoreConversationPages || pendingConversations.length > 0);
-    const nextScan =
-      hasMore && scan
-        ? {
-            mode: "full" as const,
-            startedAt: scan.startedAt,
-            conversationCursor: conversationResult.resumeScan?.conversationCursor ?? null,
-            oldestLastActivity: conversationResult.resumeScan?.oldestLastActivity ?? null,
-            activeConversation: stoppedConversation,
-            pendingConversations,
-          }
-        : undefined;
-    const discoveryComplete = !hasMoreConversationPages;
+    const stoppedConversation = pendingConversations.shift();
+    const discoveryComplete = conversationResult.continuation === null;
+    const hasMore = Boolean(stoppedConversation) || !discoveryComplete;
+    const nextToken = scan.pendingSyncToken ?? conversationResult.syncToken ?? savedSyncToken;
+    // Discovery may have produced a new token even though some message pages are still pending.
+    const syncToken = incremental && hasMore ? savedSyncToken : nextToken;
+    const nextScan = hasMore
+      ? {
+          mode: syncMode,
+          startedAt: scan.startedAt,
+          pendingSyncToken: incremental ? (nextToken ?? undefined) : undefined,
+          ...conversationResult.continuation,
+          activeConversation: stoppedConversation,
+          pendingConversations,
+        }
+      : undefined;
     proofs.unshift(
       buildLinkedInDiscoveryProof({
         accountKey,
         accountDisplayName,
         observedAt: observedBase,
-        runStartedAt: scan?.startedAt ?? observedBase,
+        runStartedAt: scan.startedAt,
         syncMode,
         complete: discoveryComplete,
-        resumeScan: discoveryComplete ? null : (conversationResult.resumeScan ?? null),
+        resumeScan: discoveryComplete ? null : (nextScan ?? null),
         conversationCount: conversationResult.conversations.length,
-        syncToken: conversationResult.syncToken ?? savedSyncToken,
+        syncToken,
       }),
     );
 
@@ -1116,8 +1078,8 @@ export async function buildLinkedInSyncBundle(options?: {
       sourceAccounts,
       rawEvents,
       sourceCursor: {
-        lastSyncAt: hasMore ? previousLastSyncAt : observedBase,
-        syncToken: conversationResult.syncToken ?? savedSyncToken,
+        lastSyncAt: hasMore ? previousLastSyncAt : scan.startedAt,
+        syncToken,
         userEntityUrn,
         scan: nextScan,
       },
