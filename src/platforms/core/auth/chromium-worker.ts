@@ -40,6 +40,7 @@ import {
 import {
   type ChromiumAuthFailureCode,
   classifyChromiumAuthWaitFailure,
+  openSignInPage,
 } from "./chromium-failure.js";
 import { installManagedChromium } from "./managed-browser.js";
 
@@ -118,6 +119,7 @@ function buildChromiumFailureResult(input: {
 }): WorkerResult {
   const errorSummaryByCode: Record<ChromiumAuthFailureCode, string> = {
     auth_window_closed: `${input.args.platform} login window closed before authentication completed`,
+    auth_navigation_failed: `Could not load the ${input.args.platform} sign-in page. Check your connection and try again.`,
     auth_timeout: `${input.args.platform} authentication timed out`,
     auth_extraction_failed: `${input.args.platform} authentication data could not be extracted`,
     browser_runtime_failed: `${input.args.platform} browser auth runtime failed`,
@@ -717,8 +719,18 @@ async function run(): Promise<void> {
       detachSlackCapture = () => captureContext.off("request", onSlackRequest);
     }
     let page = firstOpenPage(context) ?? (await context.newPage());
-    if (!page.url() || page.url() === "about:blank") {
-      await page.goto(args.launchTarget, { waitUntil: "domcontentloaded" });
+    const navigationFailure = await openSignInPage(page, args.launchTarget);
+    if (navigationFailure) {
+      process.stdout.write(
+        JSON.stringify(
+          buildChromiumFailureResult({
+            args,
+            ...navigationFailure,
+            pageSummary: summarizeBrowser(browser),
+          }),
+        ),
+      );
+      return;
     }
     await page.bringToFront().catch(() => {});
     await bringAuthBrowserToFront(profileDir);
