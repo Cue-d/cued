@@ -57,7 +57,6 @@ import {
 } from "./runtime/logs.js";
 import { readMenuBarStatusCache } from "./runtime/menu-bar-status-cache.js";
 import { buildOnboardingSnapshot, transitionOnboarding } from "./runtime/onboarding.js";
-import { runProjectionWorkerFromEnv } from "./runtime/projection/worker.js";
 import { hydrateIntegrationProjectionCounts } from "./runtime/status.js";
 import {
   checkForUpdates,
@@ -238,11 +237,6 @@ export async function runCommand(): Promise<void> {
 
   if (command === "daemon") {
     await runDaemon();
-    return;
-  }
-
-  if (command === "__projection-worker") {
-    await runProjectionWorkerFromEnv();
     return;
   }
 
