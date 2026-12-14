@@ -25,10 +25,7 @@ import {
   resolveRawEventNormalizedSchema,
 } from "../core/types/provider.js";
 import { assertKnownSyncProofKindContract } from "../platforms/core/proofs.js";
-import {
-  assertCanonicalNormalizedSchemaForWrite,
-  assertCanonicalRawEventPayloadForWrite,
-} from "../runtime/projection/events.js";
+import { assertCanonicalRawEventPayloadForWrite } from "../runtime/projection/events.js";
 import type {
   PendingRollbackState,
   UpdateErrorState,
@@ -407,7 +404,6 @@ function chunkArray<T>(items: readonly T[], size: number): T[][] {
 function buildRawEventValues(event: RawEventInput) {
   const provenance = normalizeRawEventProvenance(event.provenance);
   const normalizedSchema = resolveRawEventNormalizedSchema(event);
-  assertCanonicalNormalizedSchemaForWrite(normalizedSchema);
   assertCanonicalRawEventPayloadForWrite({ ...event, normalizedSchema });
   return {
     id: event.id,
@@ -3515,72 +3511,31 @@ export class CuedDatabase {
     }
 
     const uniqueEvents = [...new Map(events.map((event) => [event.id, event])).values()];
-    const existingIds = new Set<string>();
+    const insertedRows: Array<{ rowId: number; event: RawEventInput }> = [];
+    let firstInsertedRowId: number | null = null;
+    let lastInsertedRowId: number | null = null;
     this.writeTransaction((tx) => {
       for (const chunk of chunkArray(uniqueEvents, WRITE_BATCH_SIZE)) {
         const rows = tx
-          .select({ id: rawEvents.id })
-          .from(rawEvents)
-          .where(
-            inArray(
-              rawEvents.id,
-              chunk.map((event) => event.id),
-            ),
-          )
-          .all();
-        for (const row of rows) {
-          existingIds.add(row.id);
-        }
-      }
-
-      for (const chunk of chunkArray(uniqueEvents, WRITE_BATCH_SIZE)) {
-        tx.insert(rawEvents)
-          .values(chunk.map((event) => buildRawEventValues(event)))
+          .insert(rawEvents)
+          .values(chunk.map(buildRawEventValues))
           .onConflictDoNothing()
-          .run();
+          .returning({ id: rawEvents.id, rowId: sql<number>`rowid` })
+          .all();
+
+        // RETURNING omits conflicts and has no ordering guarantee. Match by ID
+        // to keep hook delivery in input order and track the actual projection range.
+        const rowIds = new Map(rows.map(({ id, rowId }) => [id, rowId]));
+        for (const event of chunk) {
+          const rowId = rowIds.get(event.id);
+          if (rowId == null) continue;
+          insertedRows.push({ rowId, event });
+          firstInsertedRowId = Math.min(firstInsertedRowId ?? rowId, rowId);
+          lastInsertedRowId = Math.max(lastInsertedRowId ?? rowId, rowId);
+        }
       }
     });
-
-    const insertedRowIds = new Map<string, number>();
-    let firstInsertedRowId: number | null = null;
-    let lastInsertedRowId: number | null = null;
-    const candidateEvents = uniqueEvents.filter((event) => !existingIds.has(event.id));
-    if (candidateEvents.length > 0) {
-      for (const chunk of chunkArray(candidateEvents, WRITE_BATCH_SIZE)) {
-        const rows = this.sqlite
-          .prepare(
-            `
-            SELECT id, rowid
-            FROM raw_events
-            WHERE id IN (${chunk.map(() => "?").join(", ")})
-            ORDER BY rowid ASC
-          `,
-          )
-          .all(...chunk.map((event) => event.id)) as Array<{ id: string; rowid: number }>;
-        if (rows.length === 0) {
-          continue;
-        }
-
-        for (const row of rows) {
-          insertedRowIds.set(row.id, row.rowid);
-        }
-
-        if (firstInsertedRowId == null || rows[0]!.rowid < firstInsertedRowId) {
-          firstInsertedRowId = rows[0]!.rowid;
-        }
-        const chunkLastRowId = rows[rows.length - 1]!.rowid;
-        if (lastInsertedRowId == null || chunkLastRowId > lastInsertedRowId) {
-          lastInsertedRowId = chunkLastRowId;
-        }
-      }
-    }
-    const insertedEvents = candidateEvents.filter((event) => insertedRowIds.has(event.id));
-    const insertedRows = insertedEvents
-      .map((event) => {
-        const rowId = insertedRowIds.get(event.id);
-        return rowId == null ? null : { rowId, event };
-      })
-      .filter((value): value is { rowId: number; event: RawEventInput } => value !== null);
+    const insertedEvents = insertedRows.map(({ event }) => event);
     return {
       insertedCount: insertedEvents.length,
       insertedEvents,
