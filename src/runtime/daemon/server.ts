@@ -561,15 +561,15 @@ export async function runDaemon(): Promise<void> {
       clearTimeout(menuBarStatusWriteTimer);
       menuBarStatusWriteTimer = null;
     }
-    // Row counts come from the database worker. This recount is a no-op unless something
-    // countable was written, and it calls back into this function when the counts move.
-    void readModel.refreshAggregates();
-    const aggregates = readModel.aggregates;
-    if (!aggregates) {
-      // First count is still running; keep the previous file until real numbers land.
-      return;
-    }
     try {
+      // Row counts come from the database worker. This recount is a no-op unless something
+      // countable was written, and it calls back into this function when the counts move.
+      void readModel.refreshAggregates();
+      const aggregates = readModel.aggregates;
+      if (!aggregates) {
+        // First count is still running; keep the previous file until real numbers land.
+        return;
+      }
       const written = stallMonitor.section("menu_bar_status_write", () =>
         withoutWaitingForWriteLock(db, () => {
           writeMenuBarStatusSnapshot(db, { realtime: realtimeStatuses(), bootstrap, aggregates });
@@ -828,6 +828,9 @@ export async function runDaemon(): Promise<void> {
     bootstrap.state = state;
     bootstrap.finishedAt = now();
     bootstrap.error = error ? (error instanceof Error ? error.message : String(error)) : null;
+    // The first count can publish "starting" before helper checks finish. A quiet
+    // daemon might otherwise leave that snapshot in place until the next heartbeat.
+    if (!shutdownInitiated) refreshMenuBarStatusNow("bootstrap_finished");
   };
   const runBootstrap = async () => {
     try {
