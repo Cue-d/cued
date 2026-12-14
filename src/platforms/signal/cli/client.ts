@@ -12,6 +12,22 @@ const MIN_SIGNAL_CLI_VERSION = { major: 0, minor: 13, patch: 0 } as const;
 const DEFAULT_RECEIVE_TIMEOUT_SECONDS = 1;
 const SIGNAL_HELPER_BINARY_NAME = "cued-signal-cli";
 
+// Most invocations are short-lived or waiting for notifications. Keep the initial heap
+// and JIT small while allowing growth for backlogs. Explicit JVM settings take precedence
+// because conflicting collector flags prevent the helper from starting.
+export function signalCliEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  if (
+    env.SIGNAL_CLI_OPTS != null ||
+    env.JAVA_OPTS ||
+    env.JAVA_TOOL_OPTIONS ||
+    env.JDK_JAVA_OPTIONS ||
+    env._JAVA_OPTIONS
+  ) {
+    return env;
+  }
+  return { ...env, SIGNAL_CLI_OPTS: "-Xms16m -XX:+UseSerialGC -XX:TieredStopAtLevel=1" };
+}
+
 export interface SignalCliVersion {
   major: number;
   minor: number;
@@ -263,6 +279,7 @@ async function inspectSignalBinary(cliPath: string): Promise<SignalInspection> {
   };
   try {
     const { stdout, stderr } = await execFileAsync(cliPath, ["--version"], {
+      env: signalCliEnvironment(),
       timeout: 10_000,
       maxBuffer: 1024 * 1024,
     });
@@ -473,16 +490,7 @@ export class SignalCliClient {
   }
 
   async listContacts(): Promise<SignalContact[]> {
-    const { stdout } = await execFileAsync(
-      this.cliPath,
-      this.accountArgs(["-o", "json", "listContacts"]),
-      {
-        timeout: 30_000,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-    );
-
-    return parseJsonObjects(stdout)
+    return (await this.runJson(["listContacts"]))
       .flatMap((value) => (Array.isArray(value) ? value : [value]))
       .filter((value): value is SignalContact => typeof value === "object" && value !== null)
       .filter((contact) => {
@@ -497,16 +505,7 @@ export class SignalCliClient {
   }
 
   async listGroups(): Promise<SignalGroup[]> {
-    const { stdout } = await execFileAsync(
-      this.cliPath,
-      this.accountArgs(["-o", "json", "listGroups"]),
-      {
-        timeout: 30_000,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-    );
-
-    return parseJsonObjects(stdout)
+    return (await this.runJson(["listGroups"]))
       .flatMap((value) => (Array.isArray(value) ? value : [value]))
       .filter((value): value is SignalGroup => typeof value === "object" && value !== null);
   }
@@ -514,22 +513,22 @@ export class SignalCliClient {
   async receiveMessages(
     timeoutSeconds = DEFAULT_RECEIVE_TIMEOUT_SECONDS,
   ): Promise<SignalReceivedMessage[]> {
-    const { stdout } = await execFileAsync(
-      this.cliPath,
-      this.accountArgs(["-o", "json", "receive", "--timeout", String(timeoutSeconds)]),
-      {
-        timeout: Math.max(30_000, timeoutSeconds * 2_000 + 25_000),
-        maxBuffer: 10 * 1024 * 1024,
-      },
+    const messages = await this.runJson(
+      ["receive", "--timeout", String(timeoutSeconds)],
+      Math.max(30_000, timeoutSeconds * 2_000 + 25_000),
     );
-
-    return parseJsonObjects(stdout)
+    return messages
       .map((value, index) => toSignalMessage(value, this.account, index))
       .filter((value): value is SignalReceivedMessage => value !== null);
   }
 
-  accountArgs(args: string[]): string[] {
-    return ["--config", this.configDir, "-u", this.account, ...args];
+  private async runJson(args: string[], timeout = 30_000) {
+    const { stdout } = await execFileAsync(
+      this.cliPath,
+      ["--config", this.configDir, "-u", this.account, "-o", "json", ...args],
+      { env: signalCliEnvironment(), timeout, maxBuffer: 10 * 1024 * 1024 },
+    );
+    return parseJsonObjects(stdout);
   }
 }
 
@@ -541,7 +540,7 @@ export function startSignalLinkSession(options: {
   const args = ["--config", options.configDir, "link", "-n", options.deviceName];
   const child = spawn(options.cliPath, args, {
     stdio: ["ignore", "pipe", "pipe"],
-    env: process.env,
+    env: signalCliEnvironment(),
   });
 
   let settledUri = false;
