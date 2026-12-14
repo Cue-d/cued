@@ -98,8 +98,8 @@ export const DB_WORKER_JOBS = {
   sql: handle("read", (sqlite, query: string) =>
     executeReadOnlySql(sqlite, query).map(withJsonSafeBlobs),
   ),
-  /** The row counts status shows. Counting scans the largest tables. */
-  statusAggregates: handle("read", (sqlite) => readStatusAggregates(sqlite)),
+  /** Read every count from the same snapshot, even when a sync commits mid-scan. */
+  statusAggregates: handle("read", (sqlite) => sqlite.transaction(readStatusAggregates)(sqlite)),
   /**
    * Moves committed WAL frames into the database file, so the daemon's own commits never have
    * to. Changes no data, but needs a writable connection.
