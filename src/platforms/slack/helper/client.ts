@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   SlackConversationsResult,
   SlackMessagesResult,
@@ -7,8 +8,9 @@ import type {
 } from "../transport.js";
 import type { SlackCredentials } from "../types.js";
 import { resolveSlackHelperBinary } from "./binary.js";
+import { SlackSyncPipe } from "./sync-pipe.js";
 
-interface SlackHelperCommandEnvelope<TResult = unknown> {
+export interface SlackHelperCommandEnvelope {
   ok: boolean;
   protocolVersion: number;
   error?: string;
@@ -16,7 +18,7 @@ interface SlackHelperCommandEnvelope<TResult = unknown> {
   retryAfterMs?: number;
   retryable?: boolean;
   slackCode?: string;
-  result?: TResult;
+  result?: unknown;
 }
 
 type SpawnImpl = typeof spawn;
@@ -65,6 +67,7 @@ export function isSlackAuthInvalidationError(error: unknown): boolean {
 export class SlackHelperClient implements SlackTransport {
   private readonly helperPath: string;
   private readonly spawnImpl: SpawnImpl;
+  private pipe?: SlackSyncPipe;
   private readonly timeoutMs?: number;
   private readonly retryAttempts: number;
   private readonly retryBaseMs: number;
@@ -89,6 +92,19 @@ export class SlackHelperClient implements SlackTransport {
     this.timeoutMs = options.timeoutMs;
     this.retryAttempts = Math.max(1, options.retryAttempts ?? DEFAULT_RETRY_ATTEMPTS);
     this.retryBaseMs = Math.max(0, options.retryBaseMs ?? DEFAULT_RETRY_BASE_MS);
+  }
+
+  static async withSync<T>(
+    credentials: SlackCredentials,
+    run: (client: SlackTransport) => Promise<T>,
+  ): Promise<T> {
+    const client = new SlackHelperClient(credentials);
+    client.pipe = new SlackSyncPipe(client.helperPath, credentials);
+    try {
+      return await run(client);
+    } finally {
+      client.pipe.close();
+    }
   }
 
   async testAuth(): Promise<{
@@ -178,7 +194,17 @@ export class SlackHelperClient implements SlackTransport {
 
     while (attempt < this.retryAttempts) {
       try {
-        return await this.requestOnce<TResult>(command, payload);
+        const envelope = await (this.pipe && !this.pipe.oneShot
+          ? this.pipe.request(command, payload)
+          : this.requestOnce(command, payload));
+        if (envelope.protocolVersion !== 1) {
+          throw new Error(
+            `Slack helper protocol mismatch (${envelope.protocolVersion}) for ${command}`,
+          );
+        }
+        if (!envelope.ok)
+          throw buildSlackHelperError(envelope, `Slack helper command failed: ${command}`);
+        return envelope.result as TResult;
       } catch (error) {
         lastError = error;
         attempt += 1;
@@ -189,23 +215,19 @@ export class SlackHelperClient implements SlackTransport {
           error instanceof SlackHelperError && Number.isFinite(error.retryAfterMs)
             ? Math.max(0, error.retryAfterMs ?? 0)
             : null;
-        await delay(retryAfterMs ?? this.retryBaseMs * 2 ** (attempt - 1));
+        await delay(retryAfterMs ?? this.retryBaseMs * 2 ** (attempt - 1), undefined, {
+          signal: this.pipe?.signal,
+        });
       }
     }
 
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
-  private async requestOnce<TResult>(
-    command:
-      | "authTest"
-      | "listUsers"
-      | "listConversations"
-      | "getConversationMembers"
-      | "getHistory"
-      | "getReplies",
+  private async requestOnce(
+    command: string,
     payload: Record<string, unknown>,
-  ): Promise<TResult> {
+  ): Promise<SlackHelperCommandEnvelope> {
     const child = this.spawnImpl(this.helperPath, [command], {
       stdio: ["pipe", "pipe", "pipe"],
       timeout: this.timeoutMs,
@@ -224,48 +246,25 @@ export class SlackHelperClient implements SlackTransport {
       ...payload,
     });
 
-    return await new Promise<TResult>((resolve, reject) => {
-      const rejectWithExit = (code: number | null) => {
-        const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
-        const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
-        const parsed = stdout ? tryParseHelperEnvelope<TResult>(stdout) : null;
-        if (parsed?.error) {
-          reject(buildSlackHelperError(parsed));
-          return;
-        }
-        reject(
-          new Error(
-            stderr || stdout || `Slack helper exited with code ${code ?? "unknown"} for ${command}`,
-          ),
-        );
-      };
-
+    return await new Promise<SlackHelperCommandEnvelope>((resolve, reject) => {
       child.once("error", reject);
+      child.stdin?.on("error", reject);
       child.once("close", (code) => {
-        if (code !== 0) {
-          rejectWithExit(code);
-          return;
-        }
-
         const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
-        const parsed = tryParseHelperEnvelope<TResult>(stdout);
-        if (!parsed) {
-          reject(new Error(`Slack helper returned invalid JSON for ${command}`));
-          return;
-        }
-        if (parsed.protocolVersion !== 1) {
+        const parsed = tryParseHelperEnvelope(stdout);
+        if (code !== 0 && !parsed?.error) {
           reject(
-            new Error(`Slack helper protocol mismatch (${parsed.protocolVersion}) for ${command}`),
+            new Error(
+              Buffer.concat(stderrChunks).toString("utf8").trim() ||
+                `Slack helper exited with code ${code ?? "unknown"} for ${command}`,
+            ),
           );
-          return;
+        } else if (!parsed) {
+          reject(new Error(`Slack helper returned invalid JSON for ${command}`));
+        } else {
+          resolve(parsed);
         }
-        if (!parsed.ok) {
-          reject(buildSlackHelperError(parsed, `Slack helper command failed: ${command}`));
-          return;
-        }
-        resolve(parsed.result as TResult);
       });
-
       child.stdin?.end(input);
     });
   }
@@ -286,9 +285,9 @@ function buildSlackHelperError(
   });
 }
 
-function tryParseHelperEnvelope<TResult>(raw: string): SlackHelperCommandEnvelope<TResult> | null {
+function tryParseHelperEnvelope(raw: string): SlackHelperCommandEnvelope | null {
   try {
-    return JSON.parse(raw) as SlackHelperCommandEnvelope<TResult>;
+    return JSON.parse(raw) as SlackHelperCommandEnvelope;
   } catch {
     return null;
   }
@@ -315,8 +314,4 @@ function isRetryableSlackHelperError(error: unknown): boolean {
     message.includes("rate limit") ||
     message.includes("temporarily unavailable")
   );
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

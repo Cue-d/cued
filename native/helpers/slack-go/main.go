@@ -31,40 +31,11 @@ type slackCredentials struct {
 	Cookie string `json:"cookie"`
 }
 
-type authTestRequest struct {
+type commandRequest struct {
 	Credentials slackCredentials `json:"credentials"`
-}
-
-type listUsersRequest struct {
-	Credentials slackCredentials `json:"credentials"`
-	Cursor      string           `json:"cursor"`
-	Limit       int              `json:"limit"`
-}
-
-type listConversationsRequest struct {
-	Credentials slackCredentials `json:"credentials"`
+	Command     string           `json:"command"`
+	ID          int              `json:"id"`
 	Types       string           `json:"types"`
-	Cursor      string           `json:"cursor"`
-	Limit       int              `json:"limit"`
-}
-
-type conversationMembersRequest struct {
-	Credentials slackCredentials `json:"credentials"`
-	Channel     string           `json:"channel"`
-	Cursor      string           `json:"cursor"`
-	Limit       int              `json:"limit"`
-}
-
-type historyRequest struct {
-	Credentials slackCredentials `json:"credentials"`
-	Channel     string           `json:"channel"`
-	Cursor      string           `json:"cursor"`
-	Oldest      string           `json:"oldest"`
-	Limit       int              `json:"limit"`
-}
-
-type repliesRequest struct {
-	Credentials slackCredentials `json:"credentials"`
 	Channel     string           `json:"channel"`
 	ThreadTS    string           `json:"threadTs"`
 	Cursor      string           `json:"cursor"`
@@ -73,6 +44,7 @@ type repliesRequest struct {
 }
 
 type commandEnvelope struct {
+	ID              int    `json:"id,omitempty"`
 	OK              bool   `json:"ok"`
 	ProtocolVersion int    `json:"protocolVersion"`
 	Error           string `json:"error,omitempty"`
@@ -479,15 +451,21 @@ func (r helperRunner) run(ctx context.Context, command string, stdin io.Reader) 
 		return versionResult{Version: helperVersion, ProtocolVersion: protocolVersion}, nil
 	case "status":
 		return statusResult{HelperVersion: helperVersion, ProtocolVersion: protocolVersion}, nil
+	}
+	input, err := decodeRequest[commandRequest](stdin)
+	if err != nil {
+		return nil, err
+	}
+	client, err := newSlackClient(input.Credentials, r.apiURL)
+	if err != nil {
+		return nil, err
+	}
+	return runCommand(ctx, client, command, input)
+}
+
+func runCommand(ctx context.Context, client *slackapi.Client, command string, input commandRequest) (any, error) {
+	switch command {
 	case "authTest":
-		input, err := decodeRequest[authTestRequest](stdin)
-		if err != nil {
-			return nil, err
-		}
-		client, err := newSlackClient(input.Credentials, r.apiURL)
-		if err != nil {
-			return nil, err
-		}
 		auth, err := client.AuthTestContext(ctx)
 		if err != nil {
 			return nil, err
@@ -500,14 +478,6 @@ func (r helperRunner) run(ctx context.Context, command string, stdin io.Reader) 
 			UserID: auth.UserID,
 		}, nil
 	case "listUsers":
-		input, err := decodeRequest[listUsersRequest](stdin)
-		if err != nil {
-			return nil, err
-		}
-		client, err := newSlackClient(input.Credentials, r.apiURL)
-		if err != nil {
-			return nil, err
-		}
 		pagination := client.GetUsersPaginated(
 			slackapi.GetUsersOptionLimit(input.Limit),
 			slackapi.GetUsersOptionCursor(input.Cursor),
@@ -522,14 +492,6 @@ func (r helperRunner) run(ctx context.Context, command string, stdin io.Reader) 
 		}
 		return listUsersResult{Users: users, NextCursor: page.Cursor}, nil
 	case "listConversations":
-		input, err := decodeRequest[listConversationsRequest](stdin)
-		if err != nil {
-			return nil, err
-		}
-		client, err := newSlackClient(input.Credentials, r.apiURL)
-		if err != nil {
-			return nil, err
-		}
 		channels, nextCursor, err := client.GetConversationsContext(ctx, &slackapi.GetConversationsParameters{
 			Types:  splitTypes(input.Types),
 			Cursor: input.Cursor,
@@ -544,14 +506,6 @@ func (r helperRunner) run(ctx context.Context, command string, stdin io.Reader) 
 		}
 		return listConversationsResult{Conversations: conversations, NextCursor: nextCursor}, nil
 	case "getConversationMembers":
-		input, err := decodeRequest[conversationMembersRequest](stdin)
-		if err != nil {
-			return nil, err
-		}
-		client, err := newSlackClient(input.Credentials, r.apiURL)
-		if err != nil {
-			return nil, err
-		}
 		members, nextCursor, err := client.GetUsersInConversationContext(ctx, &slackapi.GetUsersInConversationParameters{
 			ChannelID: input.Channel,
 			Cursor:    input.Cursor,
@@ -562,14 +516,6 @@ func (r helperRunner) run(ctx context.Context, command string, stdin io.Reader) 
 		}
 		return conversationMembersResult{Members: members, NextCursor: nextCursor}, nil
 	case "getHistory":
-		input, err := decodeRequest[historyRequest](stdin)
-		if err != nil {
-			return nil, err
-		}
-		client, err := newSlackClient(input.Credentials, r.apiURL)
-		if err != nil {
-			return nil, err
-		}
 		history, err := client.GetConversationHistoryContext(ctx, &slackapi.GetConversationHistoryParameters{
 			ChannelID: input.Channel,
 			Cursor:    input.Cursor,
@@ -589,14 +535,6 @@ func (r helperRunner) run(ctx context.Context, command string, stdin io.Reader) 
 			NextCursor: history.ResponseMetaData.NextCursor,
 		}, nil
 	case "getReplies":
-		input, err := decodeRequest[repliesRequest](stdin)
-		if err != nil {
-			return nil, err
-		}
-		client, err := newSlackClient(input.Credentials, r.apiURL)
-		if err != nil {
-			return nil, err
-		}
 		replies, hasMore, nextCursor, err := client.GetConversationRepliesContext(ctx, &slackapi.GetConversationRepliesParameters{
 			ChannelID: input.Channel,
 			Timestamp: input.ThreadTS,
@@ -616,8 +554,6 @@ func (r helperRunner) run(ctx context.Context, command string, stdin io.Reader) 
 			HasMore:    hasMore,
 			NextCursor: nextCursor,
 		}, nil
-	case "session":
-		return nil, errors.New("session must be run through runSession")
 	default:
 		return nil, fmt.Errorf("unknown command: %s", command)
 	}
@@ -664,20 +600,24 @@ func commandErrorEnvelope(err error) commandEnvelope {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: cued-slack-helper <version|status|authTest|listUsers|listConversations|getConversationMembers|getHistory|getReplies|session>")
+		fmt.Fprintln(os.Stderr, "usage: cued-slack-helper <version|status|authTest|listUsers|listConversations|getConversationMembers|getHistory|getReplies|session> [--sync]")
 		os.Exit(1)
 	}
 
 	command := os.Args[1]
-	baseCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	ctx, cancel := context.WithTimeout(baseCtx, requestTimeout)
-	defer cancel()
 
 	runner := newHelperRunner(runnerOptions{
 		apiURL: os.Getenv("CUED_SLACK_HELPER_API_URL"),
 	})
 
+	if len(os.Args) == 3 && os.Args[2] == "--sync" {
+		if err := runner.runSync(os.Stdin, os.Stdout); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	baseCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	if command == "session" {
 		sessionCtx := baseCtx
 		if exitCode := runSessionCommand(runner, sessionCtx, os.Stdin, os.Stdout, os.Stderr); exitCode != 0 {
@@ -686,6 +626,8 @@ func main() {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(baseCtx, requestTimeout)
+	defer cancel()
 	result, err := runner.run(ctx, command, os.Stdin)
 	if err != nil {
 		if command == "version" || command == "status" {
