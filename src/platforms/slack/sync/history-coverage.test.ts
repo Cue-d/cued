@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { SlackHelperError } from "../helper/client.js";
 import type { SlackTransport } from "../transport.js";
 import { buildSlackSyncBundle, type SlackSourceCursor } from "./bundle.js";
 
@@ -140,5 +141,172 @@ describe("Slack durable initial history coverage", () => {
     expect(catchup.syncMode).toBe("incremental");
     expect(catchup.rawEvents.filter((event) => event.entityKind === "message")).toHaveLength(1);
     expect((catchup.sourceCursor as SlackSourceCursor).lastSyncAt).toBeGreaterThan(checkpoint);
+  });
+
+  it("restarts an expired repair page without applying stale conversation positions", async () => {
+    const checkpoint = 1710000000000;
+    let expired = false;
+    const client = createClient({
+      async listConversations(types, cursor) {
+        if (types.includes("im")) return { conversations: [] };
+        if (expired && cursor)
+          throw new SlackHelperError("expired", { slackCode: "invalid_cursor" });
+        if (expired) return { conversations: [{ id: "C0" }, { id: "C3" }] };
+        if (!cursor) return { conversations: [{ id: "C1" }], nextCursor: "page-two" };
+        return { conversations: [{ id: "C2" }, { id: "C3" }] };
+      },
+      async getHistory(id) {
+        if (id === "C3" && !expired) return { messages: [], hasMore: true, nextCursor: "history" };
+        return { messages: [], hasMore: false };
+      },
+    });
+    const first = await buildSlackSyncBundle({
+      client,
+      sourceCursor: { lastSyncAt: checkpoint, hydratedConversationIds: ["C1", "C2"] },
+    });
+    const repair = await buildSlackSyncBundle({
+      client,
+      sourceCursor: first.sourceCursor,
+      apiPageBudget: 1,
+    });
+    expect(repair.sourceCursor).toMatchObject({
+      lastSyncAt: checkpoint,
+      scan: {
+        mode: "full",
+        conversationCursor: "page-two",
+        conversationIndex: 1,
+        activeConversationId: "C3",
+      },
+    });
+    expired = true;
+    const restarted = await buildSlackSyncBundle({ client, sourceCursor: repair.sourceCursor });
+    expect(restarted.sourceCursor).toMatchObject({
+      lastSyncAt: checkpoint,
+      scan: { conversationCursor: null },
+      hydratedConversationIds: ["C0", "C1", "C2"],
+    });
+    const final = await buildSlackSyncBundle({ client, sourceCursor: restarted.sourceCursor });
+    expect(final.sourceCursor).toMatchObject({
+      lastSyncAt: checkpoint,
+      hydratedConversationIds: ["C0", "C1", "C2", "C3"],
+    });
+  });
+
+  it("catches up past an inaccessible channel, then retries its history on a later poll", async () => {
+    const lastSyncAt = 1710000000000;
+    const history: string[] = [];
+    let blocked = true;
+    const client = createClient({
+      async listConversations(types, cursor) {
+        if (types.includes("im")) return { conversations: [] };
+        const id = cursor ?? "C1";
+        return {
+          conversations: [{ id }],
+          nextCursor: id === "C1" ? "C2" : id === "C2" ? "C3" : undefined,
+        };
+      },
+      async getHistory(id) {
+        history.push(id);
+        if (id === "C2" && blocked)
+          throw new SlackHelperError("blocked", { slackCode: "not_in_channel" });
+        return { messages: [], hasMore: false };
+      },
+    });
+    let sourceCursor: unknown = { lastSyncAt, hydratedConversationIds: ["C1", "C3"] };
+    for (let run = 0; run < 9 && !history.includes("C3"); run++) {
+      sourceCursor = (await buildSlackSyncBundle({ client, sourceCursor })).sourceCursor;
+    }
+    expect(history.filter((id) => id === "C2")).toHaveLength(1);
+    expect(sourceCursor).toMatchObject({ hydratedConversationIds: ["C1", "C3"] });
+    expect((sourceCursor as SlackSourceCursor).lastSyncAt).toBeGreaterThan(lastSyncAt);
+    blocked = false;
+    for (let run = 0; run < 2; run++)
+      sourceCursor = (await buildSlackSyncBundle({ client, sourceCursor })).sourceCursor;
+    expect(sourceCursor).toMatchObject({ hydratedConversationIds: ["C1", "C2", "C3"] });
+  });
+
+  it("restarts only the expired family and bounds repeating continuations", async () => {
+    const calls: string[] = [];
+    const client = createClient({
+      async listConversations(types, cursor) {
+        calls.push(cursor ?? types);
+        if (types.includes("im")) return { conversations: [] };
+        if (cursor === "expired" && calls.length === 3)
+          throw new SlackHelperError("expired", { slackCode: "invalid_cursor" });
+        return {
+          conversations: [],
+          nextCursor: cursor === "expired" ? "other" : "expired",
+        };
+      },
+      async getHistory() {
+        return { messages: [], hasMore: false };
+      },
+    });
+    const lastSyncAt = 1710000000000;
+    const first = await buildSlackSyncBundle({ client, lastSyncAt });
+    const retried = await buildSlackSyncBundle({ client, sourceCursor: first.sourceCursor });
+    expect(calls).toEqual([
+      "im,mpim",
+      "public_channel,private_channel",
+      "expired",
+      "public_channel,private_channel",
+    ]);
+    expect(retried.sourceCursor).toMatchObject({ lastSyncAt });
+    const continued = await buildSlackSyncBundle({ client, sourceCursor: retried.sourceCursor });
+    expect(continued.sourceCursor).toMatchObject({ lastSyncAt });
+    const later = await buildSlackSyncBundle({ client, sourceCursor: continued.sourceCursor });
+    expect(later.sourceCursor).toMatchObject({ lastSyncAt });
+    await expect(
+      buildSlackSyncBundle({ client, sourceCursor: later.sourceCursor }),
+    ).rejects.toThrow("stopped making progress");
+  });
+
+  it("advances discovery only after the repair page finishes and rejects a looping next page", async () => {
+    const lastSyncAt = 1710000000000;
+    const client = createClient({
+      async listConversations(types, cursor) {
+        if (types.includes("im")) return { conversations: [] };
+        if (!cursor) return { conversations: [{ id: "C1" }], nextCursor: "page2" };
+        if (cursor === "page2")
+          return { conversations: [{ id: "C2" }, { id: "C2b" }], nextCursor: "page3" };
+        return { conversations: [{ id: "C3" }], nextCursor: "page3" };
+      },
+      async getHistory() {
+        return { messages: [], hasMore: false };
+      },
+    });
+    let sourceCursor: unknown = { lastSyncAt, hydratedConversationIds: ["C1", "C3"] };
+    for (const cursor of ["page2", "page2", "page3"]) {
+      const bundle = await buildSlackSyncBundle({ client, sourceCursor });
+      sourceCursor = bundle.sourceCursor;
+      expect(sourceCursor).toMatchObject({
+        lastSyncAt,
+        scan: { discovery: { channels: { cursor } } },
+      });
+    }
+    expect(sourceCursor).toMatchObject({ hydratedConversationIds: ["C1", "C2", "C2b", "C3"] });
+    await expect(buildSlackSyncBundle({ client, sourceCursor })).rejects.toThrow(
+      "stopped making progress",
+    );
+  });
+
+  it("fails closed when a reissued cursor expires again", async () => {
+    const client = createClient({
+      async listConversations(types, cursor) {
+        if (types.includes("im")) return { conversations: [] };
+        if (cursor) throw new SlackHelperError("expired", { slackCode: "invalid_cursor" });
+        return { conversations: [], nextCursor: "same" };
+      },
+      async getHistory() {
+        return { messages: [], hasMore: false };
+      },
+    });
+    const lastSyncAt = 1710000000000;
+    const first = await buildSlackSyncBundle({ client, lastSyncAt });
+    const retry = await buildSlackSyncBundle({ client, sourceCursor: first.sourceCursor });
+    expect(retry.sourceCursor).toMatchObject({ lastSyncAt });
+    await expect(
+      buildSlackSyncBundle({ client, sourceCursor: retry.sourceCursor }),
+    ).rejects.toThrow("expired");
   });
 });

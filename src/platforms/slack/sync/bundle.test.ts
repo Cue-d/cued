@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SlackTransport } from "../transport.js";
-import { buildSlackSyncBundle } from "./bundle.js";
+import { buildSlackSyncBundle, type SlackSourceCursor } from "./bundle.js";
 
 describe("slack worker lib", () => {
   it("builds a raw event bundle from Slack users, conversations, messages, and reactions", async () => {
@@ -186,58 +186,88 @@ describe("slack worker lib", () => {
     });
   });
 
-  it("bounds incremental scans to one page per family and the last sync window", async () => {
+  it("keeps the old window until the last incremental page recovers a missed message", async () => {
     const lastSyncAt = 1710000000000;
     const expectedOldest = ((lastSyncAt - 5 * 60 * 1000) / 1000).toFixed(6);
     const history: Array<[string, string | undefined]> = [];
-    const bundle = await buildSlackSyncBundle({
-      accountKey: "default",
+    const listed: string[] = [];
+    const client: SlackTransport = {
+      async testAuth() {
+        return { ok: true, team_id: "T123", user_id: "U_SELF" };
+      },
+      async listUsers() {
+        return { users: [] };
+      },
+      async listConversations(types, cursor) {
+        listed.push(cursor ?? types);
+        if (types === "im,mpim") return { conversations: [{ id: "D123", is_im: true }] };
+        if (cursor === "filtered") return { conversations: [], nextCursor: "tail" };
+        if (cursor === "tail") return { conversations: [{ id: "C6", is_channel: true }] };
+        return {
+          conversations: Array.from({ length: 5 }, (_, i) => ({
+            id: "C" + (i + 1),
+            is_channel: true,
+          })),
+          nextCursor: "filtered",
+        };
+      },
+      async getConversationMembers() {
+        return { members: [] };
+      },
+      async getHistory(id, options) {
+        history.push([id, options?.oldest]);
+        return {
+          messages:
+            id === "C6"
+              ? [
+                  {
+                    type: "message",
+                    ts: "1710000600.000001",
+                    user: "U_BEN",
+                    text: "While disconnected",
+                  },
+                ]
+              : [],
+          hasMore: false,
+        };
+      },
+      async getReplies() {
+        return { messages: [], hasMore: false };
+      },
+    };
+    const first = await buildSlackSyncBundle({
+      client,
       lastSyncAt,
       sourceCursor: {
         teamId: "T123",
         selfUserId: "U_SELF",
-        hydratedConversationIds: ["D123", "C123"],
-      },
-      client: {
-        async testAuth() {
-          return { ok: true, team_id: "T123", user_id: "U_SELF" };
-        },
-        async listUsers() {
-          return { users: [] };
-        },
-        async listConversations(types, cursor) {
-          expect(cursor).toBeUndefined();
-          expect(["im,mpim", "public_channel,private_channel"]).toContain(types);
-          const conversation =
-            types === "im,mpim"
-              ? { id: "D123", is_im: true }
-              : {
-                  id: "C123",
-                  is_channel: true,
-                  latest: { type: "message", text: "Recent", ts: "1710000300.000000" },
-                };
-          return { conversations: [conversation], nextCursor: "ignored" };
-        },
-        async getConversationMembers() {
-          return { members: [] };
-        },
-        async getHistory(id, options) {
-          history.push([id, options?.oldest]);
-          return { messages: [], hasMore: false };
-        },
-        async getReplies() {
-          return { messages: [], hasMore: false };
-        },
+        hydratedConversationIds: ["D123", "C1", "C2", "C3", "C4", "C5", "C6"],
       },
     });
-
-    expect(history).toEqual([
-      ["D123", expectedOldest],
-      ["C123", expectedOldest],
-    ]);
-    expect(bundle.syncMode).toBe("incremental");
-    expect(bundle.hasMore).toBe(false);
-    expect(bundle.sourceCursor).not.toHaveProperty("scan");
+    expect(first.hasMore).toBe(true);
+    expect(first.sourceCursor).toMatchObject({ lastSyncAt });
+    expect(listed).toEqual(["im,mpim", "public_channel,private_channel"]);
+    const second = await buildSlackSyncBundle({
+      client,
+      sourceCursor: JSON.parse(JSON.stringify(first.sourceCursor)),
+    });
+    expect(second.sourceCursor).toMatchObject({ lastSyncAt });
+    const final = await buildSlackSyncBundle({ client, sourceCursor: second.sourceCursor });
+    expect(listed).toEqual(["im,mpim", "public_channel,private_channel", "filtered", "tail"]);
+    expect(history).toEqual(
+      ["D123", "C1", "C2", "C3", "C4", "C5", "C6"].map((id) => [id, expectedOldest]),
+    );
+    expect(
+      final.rawEvents
+        .filter((event) => event.entityKind === "message")
+        .map((event) => event.payload),
+    ).toEqual([expect.objectContaining({ content: "While disconnected" })]);
+    expect(final.syncMode).toBe("incremental");
+    expect(final.hasMore).toBe(false);
+    expect(final.sourceCursor).not.toHaveProperty("scan");
+    expect(final.sourceCursor).toMatchObject({
+      lastSyncAt: (first.sourceCursor as SlackSourceCursor).scan?.startedAt,
+    });
   });
 
   it("continues full scans from direct conversations into channels", async () => {
