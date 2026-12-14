@@ -881,7 +881,7 @@ export async function runDaemon(): Promise<void> {
     const ingestStartedAt = now();
     const runClaim = { ownerId: currentRun.owner_id, attempt: currentRun.attempt };
     const assertRunStillOwned = () => {
-      if (!db.updateRunProgress(currentRun.id, { leaseMs: INGEST_RUN_LEASE_MS, claim: runClaim })) {
+      if (!db.checkIngestLease(currentRun.id, runClaim, INGEST_RUN_LEASE_MS)) {
         throw new IngestRunSupersededError(currentRun.id);
       }
     };
@@ -1026,7 +1026,7 @@ export async function runDaemon(): Promise<void> {
         if (platform === "whatsapp") envOverrides.CUED_WHATSAPP_SYNC_SOURCE = "desktop_db";
 
         const adapterStartedAt = now();
-        db.updateRunProgress(currentRun.id, { leaseMs: INGEST_RUN_LEASE_MS, claim: runClaim });
+        assertRunStillOwned();
         const { rawEvents, ...metadata } =
           platform === "signal"
             ? await runSignalSyncExclusively(
