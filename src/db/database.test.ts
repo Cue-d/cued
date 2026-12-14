@@ -324,6 +324,45 @@ describe("CuedDatabase", () => {
     db.close();
   });
 
+  it("preserves legacy collations and indexed lease checks when trimming lookups", () => {
+    const db = createDb();
+    const raw = sqlite(db);
+    raw.exec(`
+      DELETE FROM schema_migrations WHERE id = '0030_trim_lookup_indexes';
+      CREATE INDEX idx_conversations_lookup ON conversations(platform, account_key, source_conversation_key);
+      CREATE INDEX idx_source_accounts_lookup ON source_accounts(platform, account_key COLLATE NOCASE);
+      CREATE INDEX idx_sync_runs_owner_lease ON sync_runs(owner_id, lease_expires_at);
+    `);
+    db.migrate();
+    const plan = (query: string) => raw.prepare("EXPLAIN QUERY PLAN " + query).all();
+    expect(
+      plan(
+        "SELECT id FROM conversations WHERE platform='slack' AND account_key='a' AND source_conversation_key='b'",
+      ),
+    ).toContainEqual(
+      expect.objectContaining({
+        detail: expect.stringContaining("sqlite_autoindex_conversations_"),
+      }),
+    );
+    expect(
+      raw.prepare("SELECT name FROM sqlite_master WHERE name='idx_conversations_lookup'").get(),
+    ).toBeUndefined();
+    expect(
+      raw.prepare("SELECT name FROM sqlite_master WHERE name='idx_source_accounts_lookup'").get(),
+    ).toBeDefined();
+    expect(
+      raw.prepare("SELECT name FROM sqlite_master WHERE name='idx_sync_runs_owner_lease'").get(),
+    ).toBeUndefined();
+    expect(
+      plan(
+        "UPDATE sync_runs SET lease_expires_at=100 WHERE id='run' AND attempt=1 AND owner_id='worker'",
+      ),
+    ).toContainEqual(
+      expect.objectContaining({ detail: expect.stringContaining("sqlite_autoindex_sync_runs_") }),
+    );
+    db.close();
+  });
+
   it("retains the platform lookup on older schemas without a matching unique constraint", () => {
     const db = createDb();
     const raw = sqlite(db);
