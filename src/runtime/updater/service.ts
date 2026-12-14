@@ -828,10 +828,9 @@ export async function installAvailableUpdate(db: CuedDatabase): Promise<InstallR
 
     // Own the scratch files we clean up, even if two installs choose the same stamp.
     mkdirSync(rollbackDir, { mode: 0o700 });
-    mkdirSync(appBackupPath, { recursive: true, mode: 0o700 });
-    execFileSync("rsync", ["-a", "--delete", `${installedAppPath}/`, `${appBackupPath}/`], {
-      stdio: "ignore",
-    });
+    // Clone unchanged files on APFS. Follow a symlink to the installed bundle
+    // itself, but preserve links inside it.
+    execFileSync("/bin/cp", ["-cRpH", "--", installedAppPath, appBackupPath], { stdio: "ignore" });
     backupDatabaseSnapshot(CUED_DB_PATH, dbBackupPath);
     try {
       // Test the exact, closed rollback snapshot. APFS can share its pages until
