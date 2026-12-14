@@ -379,6 +379,8 @@ export type { IntegrationProjectionCount } from "./raw-queries.js";
 
 export type LocalDrizzleDatabase = BetterSQLite3Database<typeof schema>;
 const WRITE_BATCH_SIZE = 250;
+// Each proof can write three rows. Keep the write lock bounded on large discoveries.
+const PROOFS_PER_TRANSACTION = 64;
 
 function now(): number {
   return Date.now();
@@ -1123,6 +1125,24 @@ export class CuedDatabase {
       .where(and(eq(syncProofs.platform, platform), eq(syncProofs.accountKey, accountKey)))
       .orderBy(asc(syncScopes.scopeKind), asc(syncScopes.scopeKey), asc(syncProofs.proofKind))
       .all() as SyncProofRow[];
+  }
+
+  upsertSyncProofs({
+    platform,
+    accountKey,
+    proofs,
+  }: {
+    platform: Platform;
+    accountKey: string;
+    proofs: readonly SyncProofInput[];
+  }): void {
+    // Proofs often touch the same parent and index pages. Commit those pages
+    // once per batch while preserving observation order and cursor changes.
+    for (const batch of chunkArray(proofs, PROOFS_PER_TRANSACTION)) {
+      this.writeAtomically(() => {
+        for (const proof of batch) this.upsertSyncProof({ platform, accountKey, proof });
+      });
+    }
   }
 
   upsertSyncProof(input: { platform: Platform; accountKey: string; proof: SyncProofInput }): void {

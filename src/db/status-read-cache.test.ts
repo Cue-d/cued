@@ -118,15 +118,16 @@ describe("status read cache", () => {
       expect(db.claimNextQueuedRun()?.id).toBe(id);
       db.updateRunProgress(id, { leaseMs: 1000 });
       expect(db.statusContentVersion()).toBe(version);
-      db.upsertSyncProof({
+      db.upsertSyncProofs({
         ...account,
-        proof: {
-          scope: { kind: "conversation", key: "C1" },
+        proofs: Array.from({ length: 200 }, (_, index) => ({
+          scope: { kind: "conversation", key: `C${index}` },
           proofKind: "messages",
           status: "complete",
           observedAt: 200,
-        },
+        })),
       });
+      expect(db.listSyncProofs(account.platform, account.accountKey)).toHaveLength(200);
       db.upsertSourceAccounts([{ ...account, displayName: "Renamed" }]);
       db.upsertCheckpoint({ ...account, syncMode: "incremental", lastSuccessAt: 200 });
       db.finishRun(id);
