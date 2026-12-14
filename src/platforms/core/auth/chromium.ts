@@ -7,6 +7,7 @@ import type { AuthSessionState, Platform } from "../../../core/types/provider.js
 import type { CuedDatabase } from "../../../db/database.js";
 import { parseSlackCaptureDiagnostic } from "../../slack/auth/capture-diagnostics.js";
 import type { AuthSessionSummary, IntegrationStateSummary } from "../state/types.js";
+import { workerExecArgv } from "../worker-args.js";
 import { type BrowserSetupProgress, parseBrowserSetupLine } from "./browser-setup.js";
 
 const authLogger = createLogger("auth");
@@ -77,7 +78,7 @@ function buildWorkerArgs(
   }
 
   return [
-    ...process.execArgv,
+    ...workerExecArgv(),
     resolveWorkerEntrypoint(),
     "--platform",
     session.platform,

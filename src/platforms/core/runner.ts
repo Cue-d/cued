@@ -8,6 +8,7 @@ import {
 import type { AdapterPlatform } from "../../core/types/provider.js";
 import { getAdapterDefinition } from "./registry.js";
 import type { AdapterWorkerErrorCode, AdapterWorkerOutput, SyncBundle } from "./sync.js";
+import { workerExecArgv } from "./worker-args.js";
 
 export class AdapterWorkerError extends Error {
   constructor(
@@ -40,7 +41,7 @@ export async function runAdapter(
   const workerEntrypoint = resolveWorkerEntrypoint(definition.workerEntrypoint);
 
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [...process.execArgv, workerEntrypoint], {
+    const child = spawn(process.execPath, [...workerExecArgv(), workerEntrypoint], {
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
       env: {
