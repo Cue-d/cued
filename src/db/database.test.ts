@@ -796,25 +796,26 @@ describe("CuedDatabase", () => {
     db.close();
   });
 
-  it("rejects sync proofs without a known proof contract", () => {
+  it("rolls back the proof batch, including its scopes, if a contract is invalid", () => {
     const db = createDb();
-
+    const account = { platform: "slack", accountKey: "workspace-a" } as const;
+    const parent = { kind: "account", key: account.accountKey } as const;
     expect(() =>
-      db.upsertSyncProof({
-        platform: "slack",
-        accountKey: "workspace-a",
-        proof: {
-          scope: {
-            kind: "account",
-            key: "workspace-a",
+      db.upsertSyncProofs({
+        ...account,
+        proofs: [
+          {
+            scope: { kind: "conversation", key: "C1", parent },
+            proofKind: "messages",
+            status: "complete",
+            observedAt: 100,
           },
-          proofKind: "replies",
-          status: "running",
-          observedAt: 100,
-        },
+          { scope: parent, proofKind: "replies", status: "running", observedAt: 100 },
+        ],
       }),
     ).toThrow("No sync proof contract for slack:account:replies");
-
+    expect(db.listSyncScopes(account.platform, account.accountKey)).toEqual([]);
+    expect(db.listSyncProofs(account.platform, account.accountKey)).toEqual([]);
     db.close();
   });
 

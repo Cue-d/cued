@@ -1051,7 +1051,7 @@ export async function runDaemon(): Promise<void> {
           ? bundle.diagnostics
           : null;
       if (Array.isArray(bundle.proofs)) {
-        for (const proof of bundle.proofs) db.upsertSyncProof({ platform, accountKey, proof });
+        db.upsertSyncProofs({ platform, accountKey, proofs: bundle.proofs });
       }
       const discordHydration = runDiagnostics?.discordHydration;
       if (
