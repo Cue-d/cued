@@ -1,8 +1,8 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { parse, stringify } from "smol-toml";
-import { CUED_HOOKS_PATH, ensureCuedDirs } from "../core/config.js";
+import { CUED_HOME, CUED_HOOKS_PATH, ensureCuedDirs } from "../core/config.js";
 
 export const HOOK_EVENT_NAMES = [
   "integration.authenticated",
@@ -110,19 +110,19 @@ function normalizeHook(raw: Record<string, unknown>): HookDefinition {
 
 export function loadHooksConfig(): { path: string; exists: boolean; hooks: HookDefinition[] } {
   ensureCuedDirs();
-  if (!existsSync(CUED_HOOKS_PATH)) {
-    return { path: CUED_HOOKS_PATH, exists: false, hooks: [] };
-  }
+  const exists = existsSync(CUED_HOOKS_PATH);
+  return { path: CUED_HOOKS_PATH, exists, hooks: exists ? readConfiguredHooks() : [] };
+}
 
+function readConfiguredHooks(): HookDefinition[] {
   const raw = parse(readFileSync(CUED_HOOKS_PATH, "utf8")) as HookConfigFile;
-  const hooks = Array.isArray(raw.hooks)
+  return Array.isArray(raw.hooks)
     ? raw.hooks
         // Older generated configs contain this retired event. Ignore it so
         // existing auth/sync/receive hooks remain usable without a config rewrite.
         .filter((hook) => hook.event !== "message.sent")
         .map(normalizeHook)
     : [];
-  return { path: CUED_HOOKS_PATH, exists: true, hooks };
 }
 
 function buildSampleHooks(openClaw: { detected: boolean; path: string | null }): string {
@@ -231,8 +231,15 @@ export async function emitHookEvent(
   event: HookEventName,
   payload: Record<string, unknown>,
 ): Promise<HookExecutionResult[]> {
-  const config = loadHooksConfig();
-  const matchingHooks = config.hooks.filter((hook) => hook.enabled && hook.event === event);
+  if (!existsSync(CUED_HOOKS_PATH)) return [];
+  // Never read commands from an open data directory. Avoid chmod on every message.
+  if ((statSync(CUED_HOME).mode & 0o777) !== 0o700) ensureCuedDirs();
+  const matchingHooks = readConfiguredHooks().filter(
+    (hook) => hook.enabled && hook.event === event,
+  );
+  if (matchingHooks.length === 0) return [];
+
+  ensureCuedDirs();
   const body = JSON.stringify({ event, payload }, null, 2);
 
   const executions = matchingHooks.map(
