@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { LinkedInClient } from "./client.js";
 import { getMessages } from "./messages.js";
 
 const cookies = [
@@ -19,6 +20,19 @@ const cookies = [
 describe("linkedin messages", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    { data: {} },
+    {
+      data: { messengerMessagesByConversation: { elements: [] } },
+      errors: [{ message: "private" }],
+    },
+  ])("rejects incomplete GraphQL pages returned with HTTP 200", async (payload) => {
+    vi.stubGlobal("fetch", async () => Response.json(payload));
+    await expect(getMessages(new LinkedInClient({ cookies }), "conversation")).rejects.toThrow(
+      "LinkedIn returned an incomplete message page",
+    );
   });
 
   it("uses the current message query id and parses sync-token shaped responses", async () => {
