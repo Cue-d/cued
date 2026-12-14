@@ -219,8 +219,11 @@ mkdir -p \
   "$HELPERS_DIR"
 
 ditto --noextattr --norsrc "$SWIFT_BINARY" "$MACOS_DIR/$APP_EXECUTABLE_NAME"
+# Keep the full Swift build for symbolication. Strip only the staged copy before
+# signing it under both executable names with their respective entitlements.
+strip -x "$MACOS_DIR/$APP_EXECUTABLE_NAME"
 chmod +x "$MACOS_DIR/$APP_EXECUTABLE_NAME"
-ditto --noextattr --norsrc "$SWIFT_BINARY" "$HELPERS_DIR/$HELPER_NAME"
+cp "$MACOS_DIR/$APP_EXECUTABLE_NAME" "$HELPERS_DIR/$HELPER_NAME"
 chmod +x "$HELPERS_DIR/$HELPER_NAME"
 for resource_bundle in "${SWIFT_RESOURCE_BUNDLES[@]}"; do
   bundle_name="$(basename "$resource_bundle")"
