@@ -2,27 +2,15 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface, type Interface as ReadLineInterface } from "node:readline";
 import { createLogger } from "../../../core/logging.js";
 import { type RealtimeCallbacks, RealtimeSupervisor } from "../../core/realtime-supervisor.js";
-import { type SignalReceivedMessage, toSignalMessage } from "../cli/client.js";
+import {
+  type SignalReceivedMessage,
+  signalCliEnvironment,
+  toSignalMessage,
+} from "../cli/client.js";
 
 const DEFAULT_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 60_000;
 const signalLogger = createLogger("signal");
-
-// The persistent helper mostly waits for notifications. Keep its initial heap and JIT
-// small without limiting heap growth when a backlog arrives. Mixing collector flags
-// can prevent JVM startup, so leave any explicit launch options alone.
-function realtimeEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (
-    env.SIGNAL_CLI_OPTS != null ||
-    env.JAVA_OPTS ||
-    env.JAVA_TOOL_OPTIONS ||
-    env.JDK_JAVA_OPTIONS ||
-    env._JAVA_OPTIONS
-  ) {
-    return env;
-  }
-  return { ...env, SIGNAL_CLI_OPTS: "-Xms16m -XX:+UseSerialGC -XX:TieredStopAtLevel=1" };
-}
 
 export type SignalRealtimeState =
   | "connecting"
@@ -226,7 +214,7 @@ export class SignalRealtimeSession implements SignalRealtimeSessionLike {
       ],
       {
         stdio: ["pipe", "pipe", "pipe"],
-        env: realtimeEnvironment(process.env),
+        env: signalCliEnvironment(),
       },
     );
 
