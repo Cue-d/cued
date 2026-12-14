@@ -72,8 +72,6 @@ function invalidatesAuth(response: Response): boolean {
   );
 }
 
-type HttpMethod = "GET" | "POST";
-
 export type LinkedInRequestOptions = {
   userAgent?: string;
   pageInstance?: string;
@@ -84,18 +82,13 @@ export type LinkedInRequestOptions = {
 };
 
 class AuthedRequest {
-  private method: HttpMethod = "GET";
-  private headers: Record<string, string> = {};
-  private queryParams = new Map<string, string>();
-  private rawQuery: string | null = null;
-  private body: string | null = null;
+  private readonly headers: Record<string, string> = { ...DEFAULT_HEADERS };
 
   constructor(
     private readonly url: string,
     cookies: Cookie[],
     private readonly options: LinkedInRequestOptions = {},
   ) {
-    Object.assign(this.headers, DEFAULT_HEADERS);
     if (this.options.userAgent) {
       this.headers["User-Agent"] = this.options.userAgent;
     }
@@ -104,11 +97,6 @@ class AuthedRequest {
     if (csrfToken) {
       this.headers["csrf-token"] = csrfToken;
     }
-  }
-
-  withMethod(method: HttpMethod): this {
-    this.method = method;
-    return this;
   }
 
   withHeader(key: string, value: string): this {
@@ -123,59 +111,12 @@ class AuthedRequest {
     return this;
   }
 
-  withJSONPayload(data: unknown): this {
-    this.body = JSON.stringify(data);
-    this.headers["Content-Type"] = CONTENT_TYPES.jsonUtf8;
-    return this;
-  }
-
-  withRawQuery(query: string): this {
-    this.rawQuery = query;
-    return this;
-  }
-
-  withQueryParam(key: string, value: string): this {
-    this.queryParams.set(key, value);
-    return this;
-  }
-
-  withGraphQLQuery(
-    queryId: keyof typeof GRAPHQL_QUERY_IDS,
-    variables: Record<string, string>,
-  ): this {
-    const fullQueryId = GRAPHQL_QUERY_IDS[queryId];
-    this.headers.Accept = CONTENT_TYPES.graphql;
-    this.headers.Referer = `${API_URLS.messagingBase}/`;
-    this.headers["x-li-track"] = this.options.xLiTrack ?? DEFAULT_X_LI_TRACK;
-    this.headers["x-li-page-instance"] =
-      this.options.pageInstance ?? DEFAULT_HEADERS["x-li-page-instance"];
-    this.headers["x-restli-protocol-version"] = "2.0.0";
-    this.rawQuery = `queryId=${fullQueryId}&variables=${queriesToString(variables)}`;
-    return this;
-  }
-
-  private buildUrl(): string {
-    if (this.rawQuery) {
-      return `${this.url}?${this.rawQuery}`;
-    }
-    if (this.queryParams.size === 0) {
-      return this.url;
-    }
-    const params = new URLSearchParams();
-    for (const [key, value] of this.queryParams.entries()) {
-      params.set(key, value);
-    }
-    return `${this.url}?${params.toString()}`;
-  }
-
   async doRaw(): Promise<Response> {
-    const url = this.buildUrl();
     const maxRetries = this.options.maxRetries ?? RETRY_CONFIG.maxRetries;
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-      const response = await fetch(url, {
-        method: this.method,
+      const response = await fetch(this.url, {
+        method: "GET",
         headers: this.headers,
-        body: this.body ?? undefined,
         redirect: this.options.allowRedirects === false ? "manual" : "follow",
         signal: this.options.signal,
       });
@@ -246,7 +187,7 @@ export function newGetRequest(
   cookies: Cookie[],
   options?: LinkedInRequestOptions,
 ): AuthedRequest {
-  return new AuthedRequest(url, cookies, options).withMethod("GET");
+  return new AuthedRequest(url, cookies, options);
 }
 
 export function newMessagingGraphQLRequest(
@@ -255,8 +196,9 @@ export function newMessagingGraphQLRequest(
   variables: Record<string, string>,
   options?: LinkedInRequestOptions,
 ): AuthedRequest {
-  return newGetRequest(API_URLS.messagingGraphQL, cookies, options).withGraphQLQuery(
-    queryId,
-    variables,
-  );
+  const query = `queryId=${GRAPHQL_QUERY_IDS[queryId]}&variables=${queriesToString(variables)}`;
+  return newGetRequest(`${API_URLS.messagingGraphQL}?${query}`, cookies, options)
+    .withHeader("Accept", CONTENT_TYPES.graphql)
+    .withHeader("Referer", `${API_URLS.messagingBase}/`)
+    .withXLIHeaders();
 }

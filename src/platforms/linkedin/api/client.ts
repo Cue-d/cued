@@ -1,4 +1,4 @@
-import { COOKIE_NAMES, DEFAULT_X_LI_TRACK, USER_AGENT } from "./constants.js";
+import { API_URLS, DEFAULT_X_LI_TRACK, USER_AGENT } from "./constants.js";
 import { getConnections } from "./contacts.js";
 import { getConversations, getConversationsBefore } from "./conversations.js";
 import { getReactors } from "./reactions.js";
@@ -57,10 +57,6 @@ export class LinkedInClient {
     return this._cookies;
   }
 
-  get userEntityURN(): string | null {
-    return this._userEntityURN;
-  }
-
   get requestOptions(): LinkedInRequestOptions {
     return {
       userAgent: this._userAgent,
@@ -70,23 +66,12 @@ export class LinkedInClient {
     };
   }
 
-  isAuthenticated(): boolean {
-    return (
-      this._cookies.some((cookie) => cookie.name === COOKIE_NAMES.authToken && cookie.value) &&
-      this._cookies.some((cookie) => cookie.name === COOKIE_NAMES.sessionId && cookie.value)
-    );
-  }
-
   async fetchSelf(): Promise<string> {
     if (this._userEntityURN) {
       return this._userEntityURN;
     }
 
-    const response = await newGetRequest(
-      "https://www.linkedin.com/voyager/api/me",
-      this._cookies,
-      this.requestOptions,
-    )
+    const response = await newGetRequest(API_URLS.commonMe, this._cookies, this.requestOptions)
       .withXLIHeaders()
       .doJSON<{
         data?: { plainId?: number };
@@ -114,7 +99,7 @@ export class LinkedInClient {
   }
 
   async verifySession(signal?: AbortSignal): Promise<void> {
-    await newGetRequest("https://www.linkedin.com/voyager/api/me", this._cookies, {
+    await newGetRequest(API_URLS.commonMe, this._cookies, {
       ...this.requestOptions,
       signal,
       maxRetries: 0,

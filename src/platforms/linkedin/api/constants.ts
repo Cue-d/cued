@@ -5,11 +5,9 @@ const SERVICE_VERSION = "1.13.40953";
 export const USER_AGENT = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_VERSION}.0.0.0 Safari/537.36`;
 
 export const API_URLS = {
-  voyagerGraphQL: "https://www.linkedin.com/voyager/api/graphql",
   messagingGraphQL: "https://www.linkedin.com/voyager/api/voyagerMessagingGraphQL/graphql",
   commonMe: "https://www.linkedin.com/voyager/api/me",
   connections: "https://www.linkedin.com/voyager/api/relationships/dash/connections",
-  search: "https://www.linkedin.com/voyager/api/voyagerSearchDash",
   messagingBase: "https://www.linkedin.com/messaging",
   realtimeConnect: "https://www.linkedin.com/realtime/connect",
   realtimeHeartbeat: "https://www.linkedin.com/realtime/realtimeFrontendClientConnectivityTracking",
@@ -17,11 +15,9 @@ export const API_URLS = {
 
 export const COOKIE_NAMES = {
   sessionId: "JSESSIONID",
-  authToken: "li_at",
 } as const;
 
 export const CONTENT_TYPES = {
-  jsonUtf8: "application/json; charset=UTF-8",
   linkedInNormalized: "application/vnd.linkedin.normalized+json+2.1",
   graphql: "application/graphql",
 } as const;

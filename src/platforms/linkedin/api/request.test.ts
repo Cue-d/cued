@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LinkedInAuthError, linkedInEncode, newGetRequest } from "./request.js";
+import { API_URLS, GRAPHQL_QUERY_IDS } from "./constants.js";
+import {
+  LinkedInAuthError,
+  linkedInEncode,
+  newGetRequest,
+  newMessagingGraphQLRequest,
+} from "./request.js";
 
 const cookies = [
   {
@@ -73,6 +79,32 @@ describe("linkedin request auth invalidation", () => {
       expect.objectContaining({
         headers: expect.objectContaining({
           "User-Agent": "Cued LinkedIn Test/1.0",
+        }),
+      }),
+    );
+  });
+
+  it("keeps encoded messaging variables intact on GET requests", async () => {
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await newMessagingGraphQLRequest(
+      cookies,
+      "messengerConversations",
+      { mailboxUrn: "urn%3Ali%3Atest", count: "20" },
+      { xLiTrack: "track", pageInstance: "page" },
+    ).doRaw();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${API_URLS.messagingGraphQL}?queryId=${GRAPHQL_QUERY_IDS.messengerConversations}&variables=(mailboxUrn:urn%3Ali%3Atest,count:20)`,
+      expect.objectContaining({
+        method: "GET",
+        headers: expect.objectContaining({
+          Accept: "application/graphql",
+          Referer: `${API_URLS.messagingBase}/`,
+          "x-li-track": "track",
+          "x-li-page-instance": "page",
+          "x-restli-protocol-version": "2.0.0",
         }),
       }),
     );
