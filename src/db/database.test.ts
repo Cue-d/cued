@@ -2202,7 +2202,7 @@ describe("CuedDatabase", () => {
     expect(db.getOverview().sourceAccounts).toBe(1);
     expect(db.getIntegrationState("slack", "default")).toBeNull();
     expect(insertResult.insertedCount).toBe(2);
-    expect(insertResult.insertedEvents.map((event) => event.id)).toEqual(["event-1", "event-2"]);
+    expect(insertResult.insertedRows.map(({ event }) => event.id)).toEqual(["event-1", "event-2"]);
     expect(insertResult.firstInsertedRowId).toBe(1);
     expect(insertResult.lastInsertedRowId).toBe(2);
     expect(db.listRawEvents().map((event) => event.id)).toEqual(["event-1", "event-2"]);
@@ -2230,7 +2230,6 @@ describe("CuedDatabase", () => {
     const expected = [replacement, ...fresh.slice(1)];
     expect(db.insertRawEvents(batch)).toEqual({
       insertedCount: expected.length,
-      insertedEvents: expected,
       insertedRows: expected.map((event, i) => ({ rowId: i + 2, event })),
       firstInsertedRowId: 2,
       lastInsertedRowId: expected.length + 1,
@@ -2289,7 +2288,7 @@ describe("CuedDatabase", () => {
     ]);
 
     expect(result.insertedCount).toBe(1);
-    expect(result.insertedEvents).toHaveLength(1);
+    expect(result.insertedRows).toHaveLength(1);
     expect(db.getOverview().rawEvents).toBe(1);
 
     db.close();

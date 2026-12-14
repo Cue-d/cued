@@ -1,78 +1,75 @@
 import type { ProviderRawEventInput, RawEventAcquisitionMode } from "../../core/types/provider.js";
 import type { CuedDatabase } from "../../db/database.js";
-import { INGEST_INSERT_SLICE_BUDGET_MS, INGEST_INSERT_SLICE_EVENTS } from "./settings.js";
+import { INGEST_INSERT_SLICE_BUDGET_MS, INGEST_INSERT_SLICE_EVENTS, now } from "./settings.js";
 
 type RawEventInsertResult = ReturnType<CuedDatabase["insertRawEvents"]>;
 
-const EMPTY_RAW_EVENT_INSERT_RESULT: RawEventInsertResult = {
-  insertedCount: 0,
-  insertedEvents: [],
-  insertedRows: [],
-  firstInsertedRowId: null,
-  lastInsertedRowId: null,
-};
-
-function mergeRawEventInsertResults(
-  left: RawEventInsertResult,
-  right: RawEventInsertResult,
-): RawEventInsertResult {
-  const rowIds = [
-    left.firstInsertedRowId,
-    left.lastInsertedRowId,
-    right.firstInsertedRowId,
-    right.lastInsertedRowId,
-  ].filter((rowId): rowId is number => rowId != null);
-  return {
-    insertedCount: left.insertedCount + right.insertedCount,
-    insertedEvents: [...left.insertedEvents, ...right.insertedEvents],
-    insertedRows: [...left.insertedRows, ...right.insertedRows],
-    firstInsertedRowId: rowIds.length > 0 ? Math.min(...rowIds) : null,
-    lastInsertedRowId: rowIds.length > 0 ? Math.max(...rowIds) : null,
-  };
-}
-
 /**
- * Inserts a sync bundle's raw events a few milliseconds at a time, yielding in between.
- *
- * A bundle can be thousands of events, and inserting it in one synchronous transaction stalls
- * every request for the duration. Inserts are idempotent (existing ids are skipped) and the
- * sync checkpoint only advances after the whole bundle is in, so a crash between slices just
- * means the next sync re-fetches and skips what already landed.
+ * One sync can span many pages. Only the row range and counts need to survive a slice:
+ * message hooks see the actual rows immediately, before projection can run.
  */
-export async function insertRawEventsYielding(
-  db: Pick<CuedDatabase, "insertRawEvents">,
-  events: ProviderRawEventInput[],
-  hooks: {
-    /** Checked after every yield: the world may have changed while other work ran. */
-    assertStillWanted?: () => void;
-    /**
-     * Called in the same turn as each insert, before anything else can run. Whatever must be
-     * in place before another reader sees those rows (message-hook registration, which has
-     * to precede any projection of them) belongs here, not after the whole bundle.
-     */
-    onInserted?: (inserted: RawEventInsertResult) => void;
-  } = {},
-): Promise<RawEventInsertResult> {
-  let result = EMPTY_RAW_EVENT_INSERT_RESULT;
-  let offset = 0;
-  while (offset < events.length) {
-    const sliceStartedAt = performance.now();
-    do {
-      const slice = events.slice(offset, offset + INGEST_INSERT_SLICE_EVENTS);
-      offset += slice.length;
-      const inserted = db.insertRawEvents(slice);
-      hooks.onInserted?.(inserted);
-      result = mergeRawEventInsertResults(result, inserted);
-    } while (
-      offset < events.length &&
-      performance.now() - sliceStartedAt < INGEST_INSERT_SLICE_BUDGET_MS
-    );
-    if (offset < events.length) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      hooks.assertStillWanted?.();
+export class SyncEventWriter {
+  ingestedCount = 0;
+  insertedCount = 0;
+  firstInsertedRowId: number | null = null;
+  lastInsertedRowId: number | null = null;
+  rawEventInsertMs = 0;
+  private readonly schemas = new Map<string, number>();
+
+  constructor(
+    private readonly db: Pick<CuedDatabase, "insertRawEvents">,
+    private readonly hooks: {
+      assertStillWanted?: () => void;
+      onInserted?: (inserted: RawEventInsertResult) => void;
+    } = {},
+  ) {}
+
+  // Inserts are idempotent and the checkpoint advances only after all pages land.
+  readonly insertPage = async (events: ProviderRawEventInput[]): Promise<void> => {
+    const started = now();
+    this.ingestedCount += events.length;
+    let offset = 0;
+    while (offset < events.length) {
+      const sliceStartedAt = performance.now();
+      do {
+        const slice = events.slice(offset, offset + INGEST_INSERT_SLICE_EVENTS);
+        offset += slice.length;
+        const inserted = this.db.insertRawEvents(withRawEventAcquisitionMode(slice, "sync"));
+        this.hooks.onInserted?.(inserted);
+        this.record(inserted);
+      } while (
+        offset < events.length &&
+        performance.now() - sliceStartedAt < INGEST_INSERT_SLICE_BUDGET_MS
+      );
+      if (offset < events.length) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        this.hooks.assertStillWanted?.();
+      }
+    }
+    this.rawEventInsertMs += now() - started;
+  };
+
+  private record(inserted: RawEventInsertResult): void {
+    const { firstInsertedRowId: first, lastInsertedRowId: last } = inserted;
+    if (first == null || last == null) return;
+    this.firstInsertedRowId = Math.min(this.firstInsertedRowId ?? first, first);
+    this.lastInsertedRowId = Math.max(this.lastInsertedRowId ?? last, last);
+    this.insertedCount += inserted.insertedCount;
+    for (const { event } of inserted.insertedRows) {
+      const key =
+        typeof event.normalizedSchema === "string" && event.normalizedSchema.length > 0
+          ? event.normalizedSchema
+          : `${event.entityKind}.${event.eventKind}`;
+      this.schemas.set(key, (this.schemas.get(key) ?? 0) + 1);
     }
   }
-  return result;
+
+  get insertedRawEventSchemas(): Record<string, number> | undefined {
+    if (this.schemas.size === 0) return undefined;
+    return Object.fromEntries(
+      [...this.schemas].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
+    );
+  }
 }
 
 function withRawEventAcquisitionMode(
@@ -88,29 +85,6 @@ function withRawEventAcquisitionMode(
   }));
 }
 
-function summarizeRawEventsBySchema(
-  rawEvents: ProviderRawEventInput[],
-): Record<string, number> | undefined {
-  if (rawEvents.length === 0) {
-    return undefined;
-  }
-
-  const entries = new Map<string, number>();
-  for (const rawEvent of rawEvents) {
-    const key =
-      typeof rawEvent.normalizedSchema === "string" && rawEvent.normalizedSchema.length > 0
-        ? rawEvent.normalizedSchema
-        : `${rawEvent.entityKind}.${rawEvent.eventKind}`;
-    entries.set(key, (entries.get(key) ?? 0) + 1);
-  }
-
-  return Object.fromEntries(
-    [...entries.entries()].sort((left, right) =>
-      left[0] === right[0] ? 0 : left[0] < right[0] ? -1 : 1,
-    ),
-  );
-}
-
 function isInboundMessageEvent(rawEvent: Record<string, unknown>): boolean {
   return (
     rawEvent.entityKind === "message" &&
@@ -122,11 +96,4 @@ function isInboundMessageEvent(rawEvent: Record<string, unknown>): boolean {
   );
 }
 
-export {
-  EMPTY_RAW_EVENT_INSERT_RESULT,
-  isInboundMessageEvent,
-  mergeRawEventInsertResults,
-  summarizeRawEventsBySchema,
-  withRawEventAcquisitionMode,
-  type RawEventInsertResult,
-};
+export { isInboundMessageEvent, withRawEventAcquisitionMode };

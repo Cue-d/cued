@@ -3427,7 +3427,6 @@ export class CuedDatabase {
 
   insertRawEvents(events: RawEventInput[]): {
     insertedCount: number;
-    insertedEvents: RawEventInput[];
     insertedRows: Array<{ rowId: number; event: RawEventInput }>;
     firstInsertedRowId: number | null;
     lastInsertedRowId: number | null;
@@ -3435,7 +3434,6 @@ export class CuedDatabase {
     if (events.length === 0) {
       return {
         insertedCount: 0,
-        insertedEvents: [],
         insertedRows: [],
         firstInsertedRowId: null,
         lastInsertedRowId: null,
@@ -3467,10 +3465,8 @@ export class CuedDatabase {
         }
       }
     });
-    const insertedEvents = insertedRows.map(({ event }) => event);
     return {
-      insertedCount: insertedEvents.length,
-      insertedEvents,
+      insertedCount: insertedRows.length,
       insertedRows,
       firstInsertedRowId,
       lastInsertedRowId,

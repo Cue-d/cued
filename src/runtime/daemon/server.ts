@@ -93,15 +93,7 @@ import {
   shouldDeferContinuationProjection,
   shouldProjectIngestRunInline,
 } from "./projection-scheduling.js";
-import {
-  EMPTY_RAW_EVENT_INSERT_RESULT,
-  insertRawEventsYielding,
-  isInboundMessageEvent,
-  mergeRawEventInsertResults,
-  type RawEventInsertResult,
-  summarizeRawEventsBySchema,
-  withRawEventAcquisitionMode,
-} from "./raw-events.js";
+import { isInboundMessageEvent, SyncEventWriter } from "./raw-events.js";
 import { DaemonReadModel } from "./read-model.js";
 import { createRealtimeIngest } from "./realtime-ingest.js";
 import { blockDiscordIntegration } from "./realtime-sessions.js";
@@ -885,11 +877,11 @@ export async function runDaemon(): Promise<void> {
         throw new IngestRunSupersededError(currentRun.id);
       }
     };
-    const ingestInsertHooks = {
+    const writer = new SyncEventWriter(db, {
       assertStillWanted: assertRunStillOwned,
       // Register message hooks as each slice lands. Inserting yields between slices, and a
       // projection run that starts meanwhile must find the hooks for the rows it covers.
-      onInserted: (inserted: RawEventInsertResult) => {
+      onInserted: (inserted) => {
         if (inserted.firstInsertedRowId == null || inserted.lastInsertedRowId == null) {
           return;
         }
@@ -902,7 +894,7 @@ export async function runDaemon(): Promise<void> {
           ),
         );
       },
-    };
+    });
     daemonLogger.info("ingest run started", {
       runId: currentRun.id,
       platform: currentRun.platform,
@@ -961,24 +953,6 @@ export async function runDaemon(): Promise<void> {
         "sync_runs.details_json",
       );
       const checkpoint = db.getCheckpoint(currentRun.platform, accountKey);
-      let rawEventInsertMs = 0;
-      let ingestedCount = 0;
-      let insertResult = EMPTY_RAW_EVENT_INSERT_RESULT;
-      const insertPage = async (events: SyncBundle["rawEvents"]) => {
-        ingestedCount += events.length;
-        const started = now();
-        const inserted = await insertRawEventsYielding(
-          db,
-          withRawEventAcquisitionMode(events, "sync"),
-          ingestInsertHooks,
-        );
-        rawEventInsertMs += now() - started;
-        insertResult =
-          insertResult === EMPTY_RAW_EVENT_INSERT_RESULT
-            ? inserted
-            : mergeRawEventInsertResults(insertResult, inserted);
-      };
-
       telemetry.enqueue("helper_started", {
         component: "sync",
         operation: "adapter",
@@ -1004,7 +978,7 @@ export async function runDaemon(): Promise<void> {
           ingestStartedAt,
           listAnchors: () => db.listWhatsAppHistoryBackfillAnchors(accountKey, 25),
           assertRunStillOwned,
-          insertPage,
+          insertPage: writer.insertPage,
         });
         assertRunStillOwned();
         bundle = history.bundle;
@@ -1038,7 +1012,7 @@ export async function runDaemon(): Promise<void> {
         // The fetch can take a long time. If the source was reset or the run reclaimed while it
         // ran, recording this bundle and its cursor would skip whatever was deleted.
         assertRunStillOwned();
-        await insertPage(rawEvents);
+        await writer.insertPage(rawEvents);
         bundle = metadata;
       }
 
@@ -1076,14 +1050,14 @@ export async function runDaemon(): Promise<void> {
           platform,
           runType: currentRun.run_type,
           realtimeProjectionEnabled,
-          firstInsertedRowId: insertResult.firstInsertedRowId,
-          lastInsertedRowId: insertResult.lastInsertedRowId,
-          insertedRawEvents: insertResult.insertedCount,
+          firstInsertedRowId: writer.firstInsertedRowId,
+          lastInsertedRowId: writer.lastInsertedRowId,
+          insertedRawEvents: writer.insertedCount,
         })
       ) {
         projectRealtimeRange(db, {
-          startRowId: insertResult.firstInsertedRowId!,
-          endRowId: insertResult.lastInsertedRowId!,
+          startRowId: writer.firstInsertedRowId!,
+          endRowId: writer.lastInsertedRowId!,
           batchSize: realtimeProjectionBatchSize,
           includeOverview: false,
         });
@@ -1109,12 +1083,12 @@ export async function runDaemon(): Promise<void> {
       const afterCheckpoint = now();
       const timings: IngestTiming = {
         adapterFetchMs,
-        rawEventInsertMs,
+        rawEventInsertMs: writer.rawEventInsertMs,
         realtimeProjectionMs: afterRealtimeProjection - realtimeProjectionStartedAt,
         checkpointUpdateMs: afterCheckpoint - checkpointStartedAt,
         webhookReadyMs: afterCheckpoint - ingestStartedAt,
         totalMs: afterCheckpoint - ingestStartedAt,
-        insertedRawEvents: insertResult.insertedCount,
+        insertedRawEvents: writer.insertedCount,
       };
 
       let projectionQueued = false;
@@ -1152,20 +1126,17 @@ export async function runDaemon(): Promise<void> {
           }
           projectionQueued = true;
         }
-      } else if (
-        insertResult.firstInsertedRowId != null &&
-        insertResult.lastInsertedRowId != null
-      ) {
+      } else if (writer.firstInsertedRowId != null && writer.lastInsertedRowId != null) {
         await releaseMessageReceivedHooksForRange({
-          startRowId: insertResult.firstInsertedRowId,
-          endRowId: insertResult.lastInsertedRowId,
+          startRowId: writer.firstInsertedRowId,
+          endRowId: writer.lastInsertedRowId,
         });
       }
       db.finishRun(
         currentRun.id,
         {
-          ingested: ingestedCount,
-          insertedRawEvents: insertResult.insertedCount,
+          ingested: writer.ingestedCount,
+          insertedRawEvents: writer.insertedCount,
           projectionQueued,
           hasMore: bundleHasMore,
           syncMode: checkpointSyncMode,
@@ -1183,7 +1154,7 @@ export async function runDaemon(): Promise<void> {
           ? runDetails.originTrigger
           : currentRun.trigger;
       autoSyncPacing.record(`${platform}:${accountKey}`, {
-        insertedEvents: insertResult.insertedCount,
+        insertedEvents: writer.insertedCount,
         hasMore: bundleHasMore,
         trigger: originTrigger,
       });
@@ -1225,8 +1196,8 @@ export async function runDaemon(): Promise<void> {
         accountKey,
         runType: currentRun.run_type,
         stage: "ingest",
-        ingested: ingestedCount,
-        insertedRawEvents: insertResult.insertedCount,
+        ingested: writer.ingestedCount,
+        insertedRawEvents: writer.insertedCount,
         timings,
       });
       telemetry.enqueue("sync_completed", {
@@ -1243,8 +1214,8 @@ export async function runDaemon(): Promise<void> {
         runId: currentRun.id,
         platform,
         accountKey,
-        insertedRawEvents: insertResult.insertedCount,
-        insertedRawEventSchemas: summarizeRawEventsBySchema(insertResult.insertedEvents),
+        insertedRawEvents: writer.insertedCount,
+        insertedRawEventSchemas: writer.insertedRawEventSchemas,
         totalMs: timings.totalMs,
         ...(runDiagnostics ? { diagnostics: runDiagnostics } : {}),
       });
