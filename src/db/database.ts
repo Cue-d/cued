@@ -1519,6 +1519,12 @@ export class CuedDatabase {
     projectedConversations: number;
     projectedMessages: number;
   } {
+    return this.statusReadCache.read(`projection:${platform}:${accountKey}`, () =>
+      this.readIntegrationProjectionStats(platform, accountKey),
+    );
+  }
+
+  private readIntegrationProjectionStats(platform: Platform, accountKey: string) {
     const rawEventRows = this.sqlite
       .prepare(
         `

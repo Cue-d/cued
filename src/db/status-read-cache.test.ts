@@ -190,6 +190,8 @@ describe("status read cache", () => {
     db.migrate();
     const other = openSqliteDatabase(path);
     try {
+      const stats = () => db.getIntegrationProjectionStats("slack", "a");
+      expect(stats().projectedMessages).toBe(0);
       expect(db.getMenuBarOverview().messages).toBe(0);
       other.exec(`INSERT INTO conversations(id,platform,account_key,source_conversation_key,type,created_at,updated_at)
         VALUES('c','slack','a','c','dm',1,1);
@@ -201,6 +203,21 @@ describe("status read cache", () => {
         messages: 1,
         integrationBreakdown: [{ platform: "slack", accountKey: "a", messages: 1, contacts: 0 }],
       });
+      expect(stats()).toMatchObject({ projectedMessages: 1, projectedConversations: 1 });
+      expect(db.getIntegrationProjectionStats("slack", "b").projectedMessages).toBe(0);
+      expect(db.getIntegrationProjectionStats("gmail", "a").projectedMessages).toBe(0);
+
+      const sql = db.sqliteHandle();
+      sql.exec(`INSERT INTO raw_events(id,platform,account_key,entity_kind,event_kind,observed_at,dedupe_key,payload_json)
+        VALUES('e','slack','a','message','created',1,'e','{}')`);
+      const schema = "message.created@1";
+      stats().rawEventsBySchema[schema] = 42;
+      expect(stats().rawEventsBySchema[schema]).toBe(1);
+      sql.exec("BEGIN; DELETE FROM raw_events");
+      expect(stats().rawEvents).toBe(0);
+      sql.exec("ROLLBACK");
+      expect(stats().rawEvents).toBe(1);
+
       expect(db.getMessageFtsIndexBacklog().pending).toBe(1);
       other.exec("UPDATE message_fts_index_queue SET status='failed'");
       expect(db.getMessageFtsIndexBacklog()).toMatchObject({ pending: 0, failed: 1 });
