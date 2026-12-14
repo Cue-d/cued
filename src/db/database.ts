@@ -3542,6 +3542,11 @@ export class CuedDatabase {
   ): WhatsAppHistoryBackfillAnchorRow[] {
     const boundedLimit = Math.max(1, Math.min(Math.floor(limit), 500));
     const scanLimit = Math.max(500, Math.min(boundedLimit * 100, 5_000));
+    // Keep full messages out of the sort. The open iterator pins the same read
+    // snapshot while we fetch payloads only for distinct, usable anchors.
+    const payloadFor = this.sqlite
+      .prepare<[bigint], string>("SELECT payload_json FROM raw_events WHERE rowid = ?")
+      .pluck();
     const rows = this.sqlite
       .prepare(
         `
@@ -3549,7 +3554,7 @@ export class CuedDatabase {
           external_entity_id,
           conversation_external_id,
           occurred_at,
-          payload_json
+          rowid
         FROM raw_events
         WHERE platform = 'whatsapp'
           AND account_key = ?
@@ -3562,24 +3567,27 @@ export class CuedDatabase {
         LIMIT ?
       `,
       )
-      .all(accountKey, scanLimit) as Array<{
+      .safeIntegers()
+      .iterate(accountKey, scanLimit) as Iterable<{
       external_entity_id: string | null;
       conversation_external_id: string | null;
-      occurred_at: number | null;
-      payload_json: string;
+      occurred_at: bigint | number;
+      rowid: bigint;
     }>;
 
     const anchors = new Map<string, WhatsAppHistoryBackfillAnchorRow>();
     for (const row of rows) {
       const chatJID = row.conversation_external_id?.trim();
       const messageID = row.external_entity_id?.trim();
-      const timestamp = row.occurred_at;
+      const timestamp =
+        typeof row.occurred_at === "bigint" ? Number(row.occurred_at) : row.occurred_at;
       if (!chatJID || !messageID || typeof timestamp !== "number" || anchors.has(chatJID)) {
         continue;
       }
+      const payloadJson = payloadFor.get(row.rowid);
       let fromMe = false;
       try {
-        const payload = JSON.parse(row.payload_json) as { isFromMe?: unknown };
+        const payload = JSON.parse(payloadJson ?? "{}") as { isFromMe?: unknown };
         fromMe = payload.isFromMe === true;
       } catch {
         fromMe = false;

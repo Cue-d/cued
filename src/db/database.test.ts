@@ -71,6 +71,28 @@ describe("CuedDatabase", () => {
     db.close();
   });
 
+  it("uses the newest usable WhatsApp message per chat for history backfill", () => {
+    const db = createDb();
+    db.sqliteHandle().exec(`
+      INSERT INTO raw_events (rowid, id, platform, account_key, entity_kind, event_kind,
+        external_entity_id, conversation_external_id, occurred_at, observed_at, dedupe_key, payload_json)
+      VALUES
+        (1, 'a', 'whatsapp', 'me', 'message', 'created', 'old', 'one', 8, 8, 'a', '{}'),
+        (2, 'b', 'whatsapp', 'me', 'message', 'created', 'bad', 'two', 7, 9, 'b', 'malformed'),
+        (3, 'c', 'whatsapp', 'me', 'message', 'created', 'other', 'three', 6, 9, 'c', '{"isFromMe":1}'),
+        (4, 'd', 'whatsapp', 'me', 'message', 'created', ' ', 'one', 9, 9, 'd', '{}'),
+        (9007199254740993, 'e', 'whatsapp', 'me', 'message', 'created', ' latest ', ' one ', 8, 9, 'e', '{"isFromMe":true}');
+    `);
+    const anchors = [
+      { chatJID: "one", messageID: "latest", timestamp: 8, fromMe: true },
+      { chatJID: "two", messageID: "bad", timestamp: 7, fromMe: false },
+      { chatJID: "three", messageID: "other", timestamp: 6, fromMe: false },
+    ];
+    expect(db.listWhatsAppHistoryBackfillAnchors("me", 2)).toEqual(anchors.slice(0, 2));
+    expect(db.listWhatsAppHistoryBackfillAnchors("me")).toEqual(anchors);
+    db.close();
+  });
+
   it("uses the normalized schema expression index for raw event diagnostics", () => {
     const db = createDb();
     const sqlite = (
