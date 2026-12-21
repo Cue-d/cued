@@ -2,8 +2,10 @@ import { mapWithConcurrency } from "../../../core/utils/async.js";
 import type { SyncBundle } from "../../core/sync.js";
 import {
   GmailClient,
+  type GmailHistoryListPage,
   type GmailHistoryMessageRef,
   type GmailMessage,
+  type GmailProfile,
   isGmailNotFoundError,
 } from "../api/client.js";
 import { buildGmailRawEvents } from "./events.js";
@@ -102,18 +104,38 @@ export async function buildGmailSyncBundle(
   const pageSize = positiveInt(input.pageSize ?? DEFAULT_PAGE_SIZE, 50);
   const fetchConcurrency = positiveInt(input.fetchConcurrency ?? DEFAULT_FETCH_CONCURRENCY, 8);
   const observedAt = Date.now();
-  const startedAt = cursor.startedAt ?? observedAt;
   const client = GmailClient.fromKeychain(accountKey);
   const profile = await client.getProfile();
+  return buildPageBundle(
+    { client, profile, accountKey, observedAt, pageSize, fetchConcurrency },
+    // A page token without the original snapshot cannot be resumed safely.
+    cursor.historyId?.trim() ? cursor : {},
+    pageBudget,
+  );
+}
+
+async function buildPageBundle(
+  context: {
+    client: GmailClient;
+    profile: GmailProfile;
+    accountKey: string;
+    observedAt: number;
+    pageSize: number;
+    fetchConcurrency: number;
+  },
+  cursor: GmailSourceCursor,
+  pageBudget: number,
+): Promise<SyncBundle> {
+  const { client, profile, accountKey, observedAt, pageSize, fetchConcurrency } = context;
+  const startedAt = cursor.startedAt ?? observedAt;
   const emailAddress = profile.emailAddress;
   const incremental = cursor.historicalSyncComplete === true && cursor.phase === "incremental";
   const syncMode = incremental ? "incremental" : "full";
-  const startHistoryId = incremental ? (cursor.historyId ?? profile.historyId) : undefined;
-  if (incremental && !startHistoryId) {
-    throw new Error("Gmail incremental sync is missing a start historyId");
-  }
-
-  let latestHistoryId = profile.historyId ?? cursor.historyId ?? null;
+  // Keep the snapshot from before the first messages.list page so that the
+  // next incremental run can pick up mail that arrived during the full sync.
+  const startHistoryId = cursor.historyId?.trim() || profile.historyId?.trim();
+  if (!startHistoryId) throw new Error("Gmail sync is missing a start historyId");
+  let latestHistoryId = startHistoryId;
   let pageToken = cursor.pageToken ?? null;
   let hasMore = false;
   let listedMessageCount = cursor.listedMessageCount ?? 0;
@@ -123,8 +145,19 @@ export async function buildGmailSyncBundle(
   for (let pageIndex = 0; pageIndex < pageBudget; pageIndex += 1) {
     const options = { pageToken, maxResults: pageSize };
     let refs: GmailHistoryMessageRef[];
-    if (startHistoryId) {
-      const page = await client.listHistory({ ...options, startHistoryId });
+    if (incremental) {
+      let page: GmailHistoryListPage;
+      try {
+        page = await client.listHistory({ ...options, startHistoryId });
+      } catch (error) {
+        if (!isGmailNotFoundError(error)) throw error;
+        // Gmail requires a full sync on history.list 404. A fresh cursor drops
+        // stale page tokens and coverage, and cannot enter this branch again.
+        return buildPageBundle(context, {}, pageBudget - pageIndex);
+      }
+      if (!page || typeof page !== "object" || Array.isArray(page)) {
+        throw new Error("Invalid Gmail history response");
+      }
       latestHistoryId = page.historyId ?? latestHistoryId;
       refs = extractAddedMessageRefs(page);
       pageToken = page.nextPageToken ?? null;
@@ -195,7 +228,7 @@ export async function buildGmailSyncBundle(
         resumeCursor: hasMore ? sourceCursor : null,
         coverage: {
           emailAddress,
-          historyId: incremental ? historyId : (profile.historyId ?? null),
+          historyId,
           historicalSyncComplete,
           ...bounds,
         },
