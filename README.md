@@ -178,7 +178,7 @@ Gmail sync is available in official builds. While Google OAuth review is pending
 | pnpm        | 10+                          | `pnpm --version`  |
 | macOS       | 13+ on Apple Silicon         | `sw_vers`         |
 | Swift       | 6+                           | `swift --version` |
-| Go          | 1.25.1+ for WhatsApp builds  | `go version`      |
+| Go          | 1.26.12+ for both helpers    | `go version`      |
 
 ### First install
 
