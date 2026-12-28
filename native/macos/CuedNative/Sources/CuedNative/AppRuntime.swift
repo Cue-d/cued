@@ -357,11 +357,6 @@ struct AppPlatformMessageCount {
   let messages: Int
 }
 
-struct AppUpdateSummary {
-  let availableVersion: String?
-  let releaseURL: String?
-}
-
 struct AppStatusSnapshot {
   let daemonRunning: Bool
   let daemonPID: Int?
@@ -376,7 +371,11 @@ struct AppStatusSnapshot {
   let messageBreakdown: [AppPlatformMessageCount]
   let integrations: [AppIntegrationStatus]
   let setupCompletedVersion: String?
-  let updateSummary: AppUpdateSummary?
+  let availableUpdateVersion: String?
+
+  var updateMenuTitle: String {
+    availableUpdateVersion.map { "Update Available: v\($0)" } ?? "Check for Updates"
+  }
 }
 
 enum LaunchPresentation: Equatable {
@@ -434,7 +433,7 @@ final class AppStatusStore: @unchecked Sendable {
       messageBreakdown: mergeMessageBreakdown([], integrations: integrations),
       integrations: integrations,
       setupCompletedVersion: nil,
-      updateSummary: nil
+      availableUpdateVersion: nil
     )
   }
 
@@ -496,7 +495,7 @@ final class AppStatusStore: @unchecked Sendable {
       messageBreakdown: parseMessageBreakdown(overview["messageBreakdown"]),
       integrations: mergeLiveLocalIntegrations(integrations),
       setupCompletedVersion: stringValue(install["onboardingCompletedVersion"]),
-      updateSummary: parseUpdateSummary(update)
+      availableUpdateVersion: stringValue(update["availableVersion"])
     )
   }
 
@@ -573,17 +572,6 @@ final class AppStatusStore: @unchecked Sendable {
       projectedContacts: intValue(payload["projectedContacts"]) ?? 0,
       projectedConversations: intValue(payload["projectedConversations"]) ?? 0,
       projectedMessages: intValue(payload["projectedMessages"]) ?? 0
-    )
-  }
-
-  private func parseUpdateSummary(_ value: Any?) -> AppUpdateSummary? {
-    guard let update = value as? [String: Any] else {
-      return nil
-    }
-
-    return AppUpdateSummary(
-      availableVersion: stringValue(update["availableVersion"]),
-      releaseURL: stringValue(update["releaseUrl"])
     )
   }
 
@@ -1398,6 +1386,12 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     menu.addItem(.separator())
     menu.addItem(withTitle: "Open Cued", action: #selector(openRootWindow), keyEquivalent: "").target = self
 
+    menu.addItem(
+      withTitle: snapshot.updateMenuTitle,
+      action: #selector(checkForUpdates),
+      keyEquivalent: ""
+    ).target = self
+
     let debugItem = NSMenuItem(title: "Debug", action: nil, keyEquivalent: "")
     debugItem.submenu = buildDebugMenu(snapshot: snapshot, daemonStarting: daemonStarting)
     menu.addItem(debugItem)
@@ -1572,12 +1566,6 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
       keyEquivalent: ""
     )
     daemonToggleItem.target = self
-
-    debugMenu.addItem(
-      withTitle: snapshot.updateSummary?.availableVersion.map { "Update Available: v\($0)" } ?? "Check for Updates",
-      action: #selector(checkForUpdates),
-      keyEquivalent: ""
-    ).target = self
 
     return debugMenu
   }

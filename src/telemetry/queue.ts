@@ -3,11 +3,21 @@ import { buildTelemetryEnvelope, isTelemetryEnabled, sendTelemetryEnvelope } fro
 import type { TelemetryEnvelope, TelemetryEventName, TelemetryProperties } from "./events.js";
 
 const MAX_PENDING_EVENTS = 128;
+const SAMPLE_INTERVAL_MS = 60 * 60_000;
+const MAX_SAMPLE_KEYS = 256;
+const SAMPLED_EVENTS = new Set<TelemetryEventName>([
+  "sync_started",
+  "sync_completed",
+  "sync_failed",
+  "helper_started",
+  "helper_failed",
+]);
 const DRAIN_DELAY_MS = 250;
 const SHUTDOWN_TIMEOUT_MS = 500;
 
 /** Daemon-only best-effort delivery. Short-lived CLI commands retain awaited sends. */
 export class DaemonTelemetryQueue {
+  private readonly sampledAt = new Map<string, number>();
   private readonly pending: TelemetryEnvelope[] = [];
   private readonly abort = new AbortController();
   private timer: NodeJS.Timeout | null = null;
@@ -31,11 +41,29 @@ export class DaemonTelemetryQueue {
       }
       // Only sanitized envelopes are retained; no caller objects, database handles per event,
       // durable spool, or retry backlog. Overload drops newest events.
-      this.pending.push(buildTelemetryEnvelope(this.db, event, properties));
+      const envelope = buildTelemetryEnvelope(this.db, event, properties);
+      if (this.isRepeat(envelope)) return;
+      this.pending.push(envelope);
       this.scheduleDrain();
     } catch {
       // Diagnostics must not interrupt ingestion, including during DB contention.
     }
+  }
+
+  // Limit chatter independently of the request queue. Never key on account or run IDs.
+  private isRepeat({ event_name, properties }: TelemetryEnvelope): boolean {
+    if (!SAMPLED_EVENTS.has(event_name) || !properties.platform) return false;
+    const key = JSON.stringify([event_name, properties.platform, properties.fingerprint]);
+    const now = performance.now();
+    const last = this.sampledAt.get(key);
+    if (last !== undefined && now - last < SAMPLE_INTERVAL_MS) return true;
+    this.sampledAt.delete(key);
+    if (this.sampledAt.size >= MAX_SAMPLE_KEYS) {
+      const oldest = this.sampledAt.keys().next().value;
+      if (oldest !== undefined) this.sampledAt.delete(oldest);
+    }
+    this.sampledAt.set(key, now);
+    return false;
   }
 
   private scheduleDrain(): void {
@@ -87,6 +115,7 @@ export class DaemonTelemetryQueue {
         // Honor opt-out changes made while events were queued.
         if (!isTelemetryEnabled(this.db)) {
           this.pending.length = 0;
+          this.sampledAt.clear();
           return;
         }
         // Keep the existing single-envelope endpoint contract. One request in flight,

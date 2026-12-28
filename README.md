@@ -50,6 +50,8 @@ If `~/.local/bin` is not already on your `PATH`, add it before relying on the `c
 
 Stable builds receive stable releases. Internal builds can receive stable releases and prereleases; the updater selects the highest available version with an installable macOS archive. Development builds do not check for updates.
 
+The daemon checks GitHub Releases at startup and every six hours, reusing recent checks. To install an update, open the Cued menu, choose **Update Available** or **Check for Updates**, then choose **Install and Restart**. In v0.1.51 the update command is under **Debug**. Cued waits for your approval before restarting.
+
 Run `cued update check --force` to refresh release information, then `cued update install` to install an available update. Older internal builds that cannot discover stable releases can be upgraded using the latest GitHub release above.
 
 ## Quick Start

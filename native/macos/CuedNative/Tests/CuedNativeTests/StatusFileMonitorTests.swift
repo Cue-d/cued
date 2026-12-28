@@ -18,6 +18,18 @@ final class StatusFileMonitorTests: XCTestCase {
     XCTAssertFalse(shouldRefreshExitedDaemon(renderedPID: nil))
   }
 
+  func testUpdateMenuReflectsTheLatestDaemonSnapshot() {
+    let store = AppStatusStore(dbPath: "/nonexistent/cued-test.db")
+    func title(_ payload: [String: Any]) -> String {
+      store.parseStatusPayload(
+        payload, daemonLockState: (running: false, pid: nil, updatedAt: nil)
+      ).updateMenuTitle
+    }
+    XCTAssertEqual(title([:]), "Check for Updates")
+    XCTAssertEqual(title(["update": ["availableVersion": "1.2.3"]]), "Update Available: v1.2.3")
+    XCTAssertEqual(title(["update": ["availableVersion": NSNull()]]), "Check for Updates")
+  }
+
   func testCachedRunningFlagDoesNotHideDeadDaemon() {
     let store = AppStatusStore(dbPath: "/nonexistent/cued-test.db")
     let dead = store.parseStatusPayload(
