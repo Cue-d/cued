@@ -50,7 +50,7 @@ function gmailMessage(input: {
 
 describe("Gmail sync bundle", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     gmailClientMock.getProfile.mockResolvedValue({
       emailAddress: "me@example.com",
       historyId: "history-2",
@@ -105,6 +105,111 @@ describe("Gmail sync bundle", () => {
       pageCount: 2,
       lastSyncAt: last.proofs?.[0]?.completedAt,
     });
+  });
+
+  it("restarts expired history as a paged full sync and catches up from its first snapshot", async () => {
+    gmailClientMock.listHistory.mockRejectedValueOnce({ status: 404 });
+    gmailClientMock.listMessages
+      .mockResolvedValueOnce({ nextPageToken: "more-mail" })
+      .mockResolvedValueOnce({});
+    const first = await buildGmailSyncBundle({
+      pageBudget: 1,
+      sourceCursor: {
+        phase: "incremental",
+        historicalSyncComplete: true,
+        historyId: "expired",
+        pageToken: "old-history-page",
+        pageCount: 42,
+        newestMessageInternalDate: 123,
+      },
+    });
+    expect(gmailClientMock.listMessages).toHaveBeenCalledWith({ pageToken: null, maxResults: 50 });
+    expect(first.syncMode).toBe("full");
+    expect(first.sourceCursor).toMatchObject({
+      phase: "historical",
+      historicalSyncComplete: false,
+      historyId: "history-2",
+      pageToken: "more-mail",
+      newestMessageInternalDate: null,
+      pageCount: 1,
+    });
+    expect(first.proofs?.[0]?.resumeCursor).toEqual(first.sourceCursor);
+
+    gmailClientMock.getProfile.mockResolvedValue({
+      emailAddress: "me@example.com",
+      historyId: "history-3",
+    });
+    const last = await buildGmailSyncBundle({ sourceCursor: first.sourceCursor });
+    expect(last.sourceCursor).toMatchObject({
+      phase: "incremental",
+      historicalSyncComplete: true,
+      historyId: "history-2",
+      pageToken: null,
+    });
+    expect(last.proofs?.[0]?.coverage).toMatchObject({ historyId: "history-2" });
+
+    const message = { id: "arrived-during-recovery", threadId: "thread" };
+    gmailClientMock.listHistory.mockResolvedValueOnce({
+      historyId: "history-3",
+      history: [{ messagesAdded: [{ message }] }],
+    });
+    gmailClientMock.getMessage.mockResolvedValueOnce(
+      gmailMessage({ ...message, from: "friend@example.com" }),
+    );
+    const catchUp = await buildGmailSyncBundle({ sourceCursor: last.sourceCursor });
+    expect(gmailClientMock.listHistory).toHaveBeenLastCalledWith({
+      startHistoryId: "history-2",
+      pageToken: null,
+      maxResults: 50,
+    });
+    expect(catchUp.rawEvents.some((event) => event.externalEventId === message.id)).toBe(true);
+    expect(catchUp.sourceCursor).toMatchObject({ historyId: "history-3" });
+  });
+
+  it("keeps the remaining page budget when history expires mid-run", async () => {
+    gmailClientMock.listHistory
+      .mockResolvedValueOnce({ nextPageToken: "old" })
+      .mockRejectedValueOnce({ status: 404 });
+    gmailClientMock.listMessages.mockResolvedValueOnce({ nextPageToken: "new" });
+    const result = await buildGmailSyncBundle({
+      pageBudget: 2,
+      sourceCursor: { phase: "incremental", historicalSyncComplete: true, historyId: "expired" },
+    });
+    expect(gmailClientMock.listMessages).toHaveBeenCalledTimes(1);
+    expect(result.sourceCursor).toMatchObject({ pageToken: "new", pageCount: 1 });
+  });
+
+  it("rejects malformed history and refuses to recover without a fresh snapshot", async () => {
+    const sourceCursor = { phase: "incremental", historicalSyncComplete: true, historyId: "old" };
+    gmailClientMock.listHistory.mockResolvedValueOnce(null);
+    await expect(buildGmailSyncBundle({ sourceCursor })).rejects.toThrow("Invalid Gmail history");
+    gmailClientMock.getProfile.mockResolvedValueOnce({ emailAddress: "me@example.com" });
+    gmailClientMock.listHistory.mockRejectedValueOnce({ status: 404 });
+    await expect(buildGmailSyncBundle({ sourceCursor })).rejects.toThrow(
+      "missing a start historyId",
+    );
+    expect(gmailClientMock.listMessages).not.toHaveBeenCalled();
+  });
+
+  it("restarts an unanchored page walk instead of skipping to the current profile", async () => {
+    gmailClientMock.listMessages.mockResolvedValueOnce({});
+    const result = await buildGmailSyncBundle({
+      sourceCursor: { phase: "incremental", historicalSyncComplete: true, pageToken: "orphan" },
+    });
+    expect(gmailClientMock.listHistory).not.toHaveBeenCalled();
+    expect(gmailClientMock.listMessages).toHaveBeenCalledWith({ pageToken: null, maxResults: 50 });
+    expect(result.sourceCursor).toMatchObject({ historyId: "history-2" });
+  });
+
+  it("propagates unrelated history errors and failures during recovery", async () => {
+    const sourceCursor = { phase: "incremental", historicalSyncComplete: true, historyId: "old" };
+    gmailClientMock.listHistory.mockRejectedValueOnce({ status: 429 });
+    await expect(buildGmailSyncBundle({ sourceCursor })).rejects.toMatchObject({ status: 429 });
+    expect(gmailClientMock.listMessages).not.toHaveBeenCalled();
+    gmailClientMock.listHistory.mockRejectedValueOnce({ status: 404 });
+    gmailClientMock.listMessages.mockRejectedValueOnce({ status: 404 });
+    await expect(buildGmailSyncBundle({ sourceCursor })).rejects.toMatchObject({ status: 404 });
+    expect(gmailClientMock.listMessages).toHaveBeenCalledTimes(1);
   });
 
   it("resumes historical mail and skips only messages that disappeared before fetch", async () => {
