@@ -3,7 +3,7 @@
 set -euo pipefail
 shopt -s nullglob
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 APP_DISPLAY_NAME="Cued"
 APP_BUNDLE_NAME="${APP_DISPLAY_NAME}.app"
 APP_EXECUTABLE_NAME="CuedDaemon"
@@ -14,9 +14,7 @@ APP_BUNDLE="$APP_DIST_DIR/${APP_BUNDLE_NAME}"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-RUNTIME_DIR="$RESOURCES_DIR/cued-runtime"
-RUNTIME_NODE_ROOT="$RESOURCES_DIR/runtime/node"
-RUNTIME_NODE_BIN_DIR="$RUNTIME_NODE_ROOT/bin"
+RUNTIME_NODE_BIN_DIR="$RESOURCES_DIR/runtime/node/bin"
 HELPERS_DIR="$RESOURCES_DIR/helpers"
 HELPER_NAME="cued-native-helper"
 SIGNAL_FETCH_SCRIPT="$ROOT_DIR/scripts/fetch-signal-cli-macos.sh"
@@ -34,8 +32,7 @@ NODE_PATH="${CUED_NODE_PATH:-$(command -v node)}"
 RUNTIME_BUNDLER="$ROOT_DIR/scripts/bundle-cued-runtime.mjs"
 GOOGLE_OAUTH_CLIENT_SOURCE="${CUED_BUNDLED_GOOGLE_OAUTH_CLIENT_FILE:-}"
 APP_VERSION="$("$NODE_PATH" -p "require(process.argv[1]).version" "$ROOT_DIR/package.json")"
-NODE_VERSION="$("$NODE_PATH" -p 'process.versions.node')"
-NODE_ARCH="$("$NODE_PATH" -p 'process.arch === "arm64" ? "arm64" : "x64"')"
+NODE_ARCH="$("$NODE_PATH" -p 'process.arch')"
 RELEASE_CHANNEL="${CUED_RELEASE_CHANNEL:-internal}"
 DAEMON_COMMAND="${CUED_DAEMON_COMMAND:-\"\$CUED_APP_PATH/Contents/Resources/cued-cli\" daemon}"
 DEPLOY_STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cued-runtime.XXXXXX")"
@@ -197,7 +194,6 @@ mkdir -p "$APP_DIST_DIR"
 pnpm --dir "$ROOT_DIR" typecheck >/dev/null
 swift build --package-path "$SWIFT_PACKAGE_DIR" -c release >/dev/null
 SWIFT_RESOURCE_BUNDLES=("$SWIFT_PACKAGE_DIR"/.build/*/release/*.bundle)
-NODE_RUNTIME_SOURCE_DIR="$(bash "$NODE_RUNTIME_FETCH_SCRIPT" "$NODE_VERSION" "$NODE_ARCH")"
 if [[ "${CUED_BUNDLE_SIGNAL:-0}" == "1" ]]; then
   bash "$SIGNAL_FETCH_SCRIPT" >/dev/null
 fi
@@ -207,15 +203,14 @@ GO_RELEASE_FLAGS=(-trimpath -ldflags="-s -w")
 (cd "$ROOT_DIR/native/helpers/slack-go" && GOWORK=off go build "${GO_RELEASE_FLAGS[@]}" -o "$SLACK_HELPER_SOURCE" .) >/dev/null
 mkdir -p "$(dirname "$WHATSAPP_HELPER_SOURCE")"
 (cd "$ROOT_DIR/native/helpers/whatsapp-go" && GOWORK=off go build "${GO_RELEASE_FLAGS[@]}" -o "$WHATSAPP_HELPER_SOURCE" .) >/dev/null
-# Bundled JS entry points plus the few packages that cannot be bundled (see the script).
-"$NODE_PATH" "$RUNTIME_BUNDLER" "$DEPLOY_STAGING_DIR" >/dev/null
+# Stage the verified Node runtime and JS bundle before replacing the previous app.
+bash "$NODE_RUNTIME_FETCH_SCRIPT" "$NODE_ARCH" "$DEPLOY_STAGING_DIR/runtime/node"
+"$NODE_PATH" "$RUNTIME_BUNDLER" "$DEPLOY_STAGING_DIR/cued-runtime" >/dev/null
 
 rm -rf "$APP_BUNDLE"
 mkdir -p \
   "$MACOS_DIR" \
   "$RESOURCES_DIR" \
-  "$RUNTIME_DIR" \
-  "$RUNTIME_NODE_BIN_DIR" \
   "$HELPERS_DIR"
 
 ditto --noextattr --norsrc "$SWIFT_BINARY" "$MACOS_DIR/$APP_EXECUTABLE_NAME"
@@ -229,13 +224,9 @@ for resource_bundle in "${SWIFT_RESOURCE_BUNDLES[@]}"; do
   bundle_name="$(basename "$resource_bundle")"
   cp -R "$resource_bundle" "$RESOURCES_DIR/$bundle_name"
 done
-cp "$NODE_RUNTIME_SOURCE_DIR/bin/node" "$RUNTIME_NODE_BIN_DIR/node"
+cp -R "$DEPLOY_STAGING_DIR/." "$RESOURCES_DIR/"
 # Local symbols only serve native debuggers; exported ones, which addons link against, stay.
 strip -x "$RUNTIME_NODE_BIN_DIR/node" 2>/dev/null
-cp "$NODE_RUNTIME_SOURCE_DIR/LICENSE" "$RUNTIME_NODE_ROOT/LICENSE"
-# Node embeds its standard library; npm/Corepack are build tools, not runtime dependencies.
-chmod +x "$RUNTIME_NODE_BIN_DIR/node"
-cp -R "$DEPLOY_STAGING_DIR/." "$RUNTIME_DIR/"
 if [[ "${CUED_BUNDLE_SIGNAL:-0}" == "1" ]]; then
   cp -R "$SIGNAL_HELPER_SOURCE_DIR" "$HELPERS_DIR/signal-cli"
 fi
