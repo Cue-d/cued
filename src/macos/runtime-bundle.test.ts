@@ -71,6 +71,11 @@ describe("bundled runtime", () => {
     expect(manifest.version).toMatch(/^\d+\.\d+\.\d+/);
   });
 
+  it("omits TypeScript sources and source maps from shipped dependencies", () => {
+    const files = readdirSync(join(outDir, "node_modules"), { recursive: true, encoding: "utf8" });
+    expect(files.filter((file) => /\.(ts|tsx|map)$/.test(file))).toEqual([]);
+  });
+
   it("resolves module-relative paths as the unbundled modules did", () => {
     // The registry is bundled away from src/platforms/core but must still find the workers.
     const registryFile = readdirSync(join(outDir, "dist"), { recursive: true, encoding: "utf8" })

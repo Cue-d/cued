@@ -82,8 +82,8 @@ const EXTERNAL_PACKAGE_PRUNE = {
     "index.d.ts",
     "README.md",
   ],
-  // `types` is TypeScript only; `lib/vite` holds the trace viewer and recorder web apps.
-  "playwright-core": ["types", "lib/vite", "README.md"],
+  // Omit type definitions, recorder and trace viewer assets, and component test templates.
+  "playwright-core": ["types", "lib/vite", "lib/tools/skills", "README.md"],
 };
 
 /** Files restored after pruning. */

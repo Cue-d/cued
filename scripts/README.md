@@ -44,24 +44,28 @@ releases require it: `release-cued-macos.sh` refuses to start without a valid fi
 
 ## Sign-in browser
 
-Chromium is not bundled. Browser-based sign-ins (Slack, LinkedIn, Discord) open in a
-Chromium-family browser that is already installed, tried in this order from `/Applications`
-and then `~/Applications`: Google Chrome, Chromium, Microsoft Edge, Brave Browser. If one fails
-to launch, the next is tried. Each browser gets its own Cued profile under
-`~/.cued/browser/<platform>/<account>/<browser>`, separate from the person's own browser
-profile, so their running browser is not touched.
+Cued keeps sign-in separate from your personal browser profile. Slack tries Cued's
+managed Chromium first. LinkedIn and Discord try installed browsers first. Cued looks
+for Google Chrome, Chromium, Microsoft Edge and Brave Browser in that order, checking
+`/Applications` and then `~/Applications` for each. Profiles live under
+`~/.cued/browser/<platform>/<account>/<browser>`.
 
-When no installed browser works, Cued downloads the Chromium build pinned in
-`packaging/chromium-runtime.json` (the build Playwright installs, from Playwright's CDN) into
-`~/.cued/browsers/`, verifies its SHA-256, and uses it. The download reports progress in the
-sign-in's auth session (`resultSummary.browserDownload`). `cued browser status` shows which
-browser will be used; `cued browser install` downloads the fallback ahead of time;
-`cued doctor` reports it as the `auth_browser` check. `CUED_CHROMIUM_EXECUTABLE_PATH` overrides
-all of this with a single browser and never downloads.
+Cued downloads its managed browser on demand from the Playwright CDN. It checks the
+archive against the SHA-256 in `packaging/chromium-runtime.json` before extracting it
+into `~/.cued/browsers/`. The sign-in session reports progress in
+`resultSummary.browserSetup`. Set `CUED_CHROMIUM_EXECUTABLE_PATH` to use only that
+executable for sign-in and skip automatic downloads.
 
-When Playwright is upgraded, update the pin: take `revision` and `browserVersion` for
-`chromium` from `playwright-core/browsers.json`, and the SHA-256 of both archives
-(`chromium-mac-arm64.zip`, `chromium-mac.zip`). A unit test fails until the pin matches.
+- `cued browser status` lists browser candidates and the managed download status.
+- `cued browser install` explicitly installs the managed browser.
+- `cued doctor` reports browser availability under `auth_browser`.
+
+To upgrade Playwright, read the Chromium `revision` and `browserVersion` from
+`playwright-core/browsers.json`. Check the download URLs with
+`pnpm exec playwright-core install --dry-run chromium` on macOS 14+ for both architectures. Verify
+`chrome-mac-arm64.zip` and `chrome-mac-x64.zip` against the matching Chrome for Testing
+release, then record each SHA-256 and executable path. The pin test checks the release
+metadata and paths. Check the archive hashes separately.
 `validate-cued-release-artifact.sh` fails if a browser is bundled again.
 
 ## macOS Permissions
