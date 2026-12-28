@@ -563,8 +563,18 @@ export function setUpdateHelperLastError(dbPath: string, message: string | null)
   }
 }
 
-async function prepareReleaseInstall(db: CuedDatabase): Promise<DownloadedRelease> {
+async function prepareReleaseInstall(
+  db: CuedDatabase,
+  expectedVersion?: string,
+): Promise<DownloadedRelease> {
   const status = await checkForUpdates(db, { force: true });
+  // A notification may outlive its release. A failed refresh can still return a cached offer.
+  if (status.lastError) {
+    throw new Error(`Could not verify the latest release: ${status.lastError.message}`);
+  }
+  if (expectedVersion && status.availableVersion !== expectedVersion) {
+    throw new Error("This update is no longer current. Check for updates again in the Cued menu.");
+  }
   if (!status.available || !status.availableVersion || !status.tarballUrl) {
     throw new Error("No newer update is available");
   }
@@ -798,11 +808,14 @@ function spawnUpdateHelper(
   child.unref();
 }
 
-export async function installAvailableUpdate(db: CuedDatabase): Promise<InstallResult> {
+export async function installAvailableUpdate(
+  db: CuedDatabase,
+  expectedVersion?: string,
+): Promise<InstallResult> {
   const startedAt = now();
   ensureCuedDirs();
   const { installedAppPath } = assertInstalledContext();
-  const prepared = await prepareReleaseInstall(db);
+  const prepared = await prepareReleaseInstall(db, expectedVersion);
 
   try {
     await sendTelemetryEventSafe(db, "update_install_started", {

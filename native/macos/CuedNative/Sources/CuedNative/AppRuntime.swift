@@ -465,6 +465,14 @@ final class AppStatusStore: @unchecked Sendable {
     let app = payload["app"] as? [String: Any] ?? [:]
     let install = app["install"] as? [String: Any] ?? [:]
     let update = payload["update"] as? [String: Any] ?? [:]
+    // An old status file can survive the restart into the new bundle.
+    let runningVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    let availableVersion = stringValue(update["availableVersion"]).flatMap { version -> String? in
+      guard !version.isEmpty, version != runningVersion, version != stringValue(update["currentVersion"]),
+        stringValue(update["releaseChannel"]) != "dev"
+      else { return nil }
+      return version
+    }
     let daemon = payload["daemon"] as? [String: Any] ?? [:]
     let daemonUpdatedAt = intValue(daemon["updated_at"]) ?? daemonLockState.updatedAt
     let daemonPID = intValue(daemon["pid"]) ?? daemonLockState.pid
@@ -495,7 +503,7 @@ final class AppStatusStore: @unchecked Sendable {
       messageBreakdown: parseMessageBreakdown(overview["messageBreakdown"]),
       integrations: mergeLiveLocalIntegrations(integrations),
       setupCompletedVersion: stringValue(install["onboardingCompletedVersion"]),
-      availableUpdateVersion: stringValue(update["availableVersion"])
+      availableUpdateVersion: availableVersion
     )
   }
 
@@ -1144,6 +1152,8 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
   private var timer: Timer?
   private var appLaunchTelemetryTask: Task<Void, Never>?
   private var shouldAutoStartDaemon = true
+  private var updateNotifications: UpdateNotifications?
+  private var activeUpdate: UpdateCommand?
   private var renderedDaemonPID: Int?
   private let statusItemImage = MenuBarAppController.loadStatusItemImage()
 
@@ -1170,6 +1180,12 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
   }
 
   private let powerStatePublisher = PowerStatePublisher(path: "\(configuredCuedHomePath())/power-state.json")
+
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    updateNotifications = UpdateNotifications.register { [weak self] command in
+      self?.runUpdate(command)
+    }
+  }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     powerStatePublisher.start()
@@ -1229,7 +1245,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
 
   @objc private func maintainRuntime() {
     menuBarLease.heartbeat()
-    if shouldAutoStartDaemon {
+    if shouldAutoStartDaemon, !isInstallingUpdate {
       daemonSupervisor.startIfNeeded()
     }
     if shouldRefreshExitedDaemon(renderedPID: renderedDaemonPID) {
@@ -1258,29 +1274,53 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     NSApp.terminate(nil)
   }
 
+  private var isInstallingUpdate: Bool {
+    if case .install = activeUpdate { return true }
+    return false
+  }
+
   @objc private func checkForUpdates() {
+    runUpdate(.check)
+  }
+
+  private func runUpdate(_ command: UpdateCommand) {
+    guard activeUpdate == nil else { return }
+    activeUpdate = command
     let daemonSupervisor = self.daemonSupervisor
     Task.detached(priority: .userInitiated) { [daemonSupervisor] in
-      let result = daemonSupervisor.runCLI(arguments: ["update", "check", "--force"])
-      let updateStatus = result.flatMap { output in
-        decodeCLIJSON(UpdateStatusResponse.self, status: output.status, stdout: output.stdout)
-      }
-
+      let result = daemonSupervisor.runCLI(arguments: command.arguments)
       await MainActor.run { [weak self] in
-        guard let self else {
-          return
+        guard let self else { return }
+        let message = result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch command {
+        case .check:
+          let status = result.flatMap {
+            decodeCLIJSON(UpdateStatusResponse.self, status: $0.status, stdout: $0.stdout)
+          }
+          self.refreshStatus()
+          self.activeUpdate = nil
+          if let status {
+            self.presentUpdateStatus(status)
+          } else {
+            self.presentAlert(
+              title: "Update Check Failed",
+              message: message.isEmpty ? "Cued could not check GitHub Releases right now." : message
+            )
+          }
+        case .install:
+          let response = result.flatMap {
+            decodeCLIJSON(UpdateInstallResponse.self, status: $0.status, stdout: $0.stdout)
+          }
+          if response?.started == true {
+            NSApp.terminate(nil)
+            return
+          }
+          self.activeUpdate = nil
+          self.presentAlert(
+            title: "Install Failed",
+            message: message.isEmpty ? "Cued could not start the update installer." : message
+          )
         }
-        self.refreshStatus()
-        if let updateStatus {
-          self.presentUpdateStatus(updateStatus)
-          return
-        }
-
-        let message = result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.presentAlert(
-          title: "Update Check Failed",
-          message: message?.isEmpty == false ? message! : "Cued could not check GitHub Releases right now."
-        )
       }
     }
   }
@@ -1325,6 +1365,9 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
 
   private func rebuildMenu(menu existingMenu: NSMenu? = nil) {
     let snapshot = statusStore.readSnapshot()
+    if activeUpdate == nil {
+      updateNotifications?.observe(snapshot.availableUpdateVersion)
+    }
     renderedDaemonPID = snapshot.daemonRunning ? snapshot.daemonPID : nil
     let daemonStarting = daemonSupervisor.isLaunching(snapshot: snapshot)
     if let button = statusItem.button {
@@ -1384,13 +1427,10 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     ).isEnabled = false
 
     menu.addItem(.separator())
-    menu.addItem(withTitle: "Open Cued", action: #selector(openRootWindow), keyEquivalent: "").target = self
-
-    menu.addItem(
-      withTitle: snapshot.updateMenuTitle,
-      action: #selector(checkForUpdates),
-      keyEquivalent: ""
-    ).target = self
+    for item in Self.primaryMenuItems(snapshot: snapshot, activeUpdate: activeUpdate) {
+      item.target = self
+      menu.addItem(item)
+    }
 
     let debugItem = NSMenuItem(title: "Debug", action: nil, keyEquivalent: "")
     debugItem.submenu = buildDebugMenu(snapshot: snapshot, daemonStarting: daemonStarting)
@@ -1402,8 +1442,29 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
     if existingMenu == nil { statusItem.menu = menu }
   }
 
+  static func primaryMenuItems(snapshot: AppStatusSnapshot, activeUpdate: UpdateCommand?) -> [NSMenuItem] {
+    let open = NSMenuItem(title: "Open Cued", action: #selector(openRootWindow), keyEquivalent: "")
+    let update = NSMenuItem(title: snapshot.updateMenuTitle, action: #selector(checkForUpdates), keyEquivalent: "")
+    if let activeUpdate {
+      update.action = nil
+      switch activeUpdate {
+      case .check: update.title = "Checking for Updates…"
+      case .install: update.title = "Installing Update…"
+      }
+    }
+    guard snapshot.availableUpdateVersion != nil else { return [open, update] }
+    update.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
+    return [update, open]
+  }
+
   private func presentUpdateStatus(_ status: UpdateStatusResponse) {
+    if let error = status.lastError {
+      presentAlert(title: "Updater Error", message: error.message)
+      return
+    }
+
     if status.available, let targetVersion = status.availableVersion {
+      updateNotifications?.markPresented(targetVersion)
       let alert = NSAlert()
       alert.alertStyle = .informational
       alert.messageText = "Update Available: v\(targetVersion)"
@@ -1417,7 +1478,7 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
       NSApp.activate(ignoringOtherApps: true)
       let response = alert.runModal()
       if response == .alertFirstButtonReturn {
-        installUpdate()
+        runUpdate(.install(targetVersion))
         return
       }
       if status.releaseUrl != nil, response == NSApplication.ModalResponse.alertThirdButtonReturn {
@@ -1426,41 +1487,10 @@ final class MenuBarAppController: NSObject, NSApplicationDelegate, NSMenuDelegat
       return
     }
 
-    if let error = status.lastError {
-      presentAlert(title: "Updater Error", message: error.message)
-      return
-    }
-
     presentAlert(
       title: "Cued Is Up To Date",
       message: "You are already running v\(status.currentVersion)."
     )
-  }
-
-  private func installUpdate() {
-    let daemonSupervisor = self.daemonSupervisor
-    Task.detached(priority: .userInitiated) { [daemonSupervisor] in
-      let result = daemonSupervisor.runCLI(arguments: ["update", "install"])
-      let installResponse = result.flatMap { output in
-        decodeCLIJSON(UpdateInstallResponse.self, status: output.status, stdout: output.stdout)
-      }
-
-      await MainActor.run { [weak self] in
-        guard let self else {
-          return
-        }
-        if let installResponse, installResponse.started {
-          NSApp.terminate(nil)
-          return
-        }
-
-        let message = result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.presentAlert(
-          title: "Install Failed",
-          message: message?.isEmpty == false ? message! : "Cued could not start the update installer."
-        )
-      }
-    }
   }
 
   private func presentAlert(title: String, message: String) {
