@@ -54,6 +54,37 @@ function simulateIdle(input: {
   return { runs: runTimes.length, longestGapMs, runTimes };
 }
 
+describe("failed background syncs", () => {
+  it("allows one normal retry, then backs off only the failing account until success", () => {
+    const pacing = new AutoSyncPacing();
+    const key = "gmail:a";
+    const interval = (account: string) =>
+      pacing.interval(account, { baseMs: MINUTE, push: "none", power: AC });
+    for (const minutes of [1, 2, 4, 8, 15, 15]) {
+      pacing.recordFailure(key);
+      expect(interval(key)).toBe(minutes * MINUTE);
+      expect(interval("gmail:b")).toBe(MINUTE);
+    }
+    pacing.record(key, { insertedEvents: 2, hasMore: false, trigger: "scheduler" });
+    expect(interval(key)).toBe(MINUTE);
+    pacing.recordFailure(key);
+    expect(interval(key)).toBe(MINUTE);
+  });
+
+  it("preserves healthy push pacing and clears failure delays on activity or wake", () => {
+    const pacing = new AutoSyncPacing();
+    const key = "slack:team";
+    const interval = (push: PushPathState) => pacing.interval(key, { baseMs: MINUTE, push });
+    for (const reset of [() => pacing.reset(key), () => pacing.resetAll()]) {
+      for (let i = 0; i < 6; i++) pacing.recordFailure(key);
+      expect(interval("healthy")).toBe(30 * MINUTE);
+      expect(interval("down")).toBe(15 * MINUTE);
+      reset();
+      expect(interval("down")).toBe(MINUTE);
+    }
+  });
+});
+
 describe("idle back-off for poll-only sources", () => {
   it("doubles after each quiet run up to 4x on AC power", () => {
     const pacing = new AutoSyncPacing();

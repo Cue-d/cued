@@ -805,7 +805,11 @@ export async function runDaemon(): Promise<void> {
 
     updateCheckPromise = (async () => {
       try {
-        await checkForUpdates(db, { force });
+        const previous = db.getUpdateReleaseState()?.availableVersion;
+        const update = await checkForUpdates(db, { force });
+        if (update.availableVersion !== (previous ?? null)) {
+          requestMenuBarStatusWrite("update_changed");
+        }
       } catch (error) {
         daemonLogger.warn("background update check failed", error);
       } finally {
@@ -1231,9 +1235,12 @@ export async function runDaemon(): Promise<void> {
         requestMenuBarStatusWrite("ingest_deferred");
         return;
       }
-      autoSyncPacing.reset(
-        `${currentRun.platform}:${currentRun.account_key ?? getDefaultAccountKeyForPlatform(currentRun.platform as Platform)}`,
-      );
+      const pacingKey = `${currentRun.platform}:${currentRun.account_key ?? getDefaultAccountKeyForPlatform(currentRun.platform as Platform)}`;
+      if (currentRun.trigger === "scheduler") {
+        autoSyncPacing.recordFailure(pacingKey);
+      } else {
+        autoSyncPacing.reset(pacingKey);
+      }
       const errorMessage = error instanceof Error ? error.message : String(error);
       daemonLogger.error("ingest run failed", {
         runId: currentRun.id,

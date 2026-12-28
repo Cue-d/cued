@@ -37,6 +37,40 @@ function blackhole() {
 }
 
 describe("daemon telemetry queue", () => {
+  it("limits repeated diagnostics without crowding out lifecycle events or new failures", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
+    queue = new DaemonTelemetryQueue(db, { fetchImpl });
+    for (let i = 0; i < 500; i++) {
+      const props = { platform: "gmail", run_id: String(i), error_code: "timeout" };
+      queue.enqueue("sync_started", props);
+      queue.enqueue("helper_started", props);
+      queue.enqueue("sync_failed", props);
+      queue.enqueue("helper_failed", props);
+      queue.enqueue("sync_completed", props);
+    }
+    queue.enqueue("sync_failed", { platform: "gmail", error_code: "auth_failed" });
+    queue.enqueue("sync_completed", { platform: "slack" });
+    queue.enqueue("app_launched");
+    queue.enqueue("app_launched");
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    queue.enqueue("sync_completed", { platform: "gmail" });
+    await queue.close();
+    expect(
+      fetchImpl.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).event_name),
+    ).toEqual([
+      "sync_started",
+      "helper_started",
+      "sync_failed",
+      "helper_failed",
+      "sync_completed",
+      "sync_failed",
+      "sync_completed",
+      "app_launched",
+      "app_launched",
+      "sync_completed",
+    ]);
+  });
+
   it("does not wait for a blackholed endpoint and bounds backlog and concurrency", async () => {
     const fetchImpl = blackhole();
     queue = new DaemonTelemetryQueue(db, { fetchImpl });

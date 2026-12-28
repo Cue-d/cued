@@ -32,6 +32,8 @@ export const AUTO_SYNC_PACING = {
   safetyNetBaseMultiple: 8,
   /** Most an interval grows after quiet runs, as a multiple of the normal interval. */
   pollOnlyCap: 4,
+  /** Repeated scheduler failures back off without delaying manual requests. */
+  failureRetryCapMs: 15 * 60_000,
   pushDownCap: 2,
   /** The poll-only cap and the safety net are multiplied by this on battery or Low Power Mode. */
   onBatteryFactor: 2,
@@ -50,6 +52,7 @@ const SCHEDULED_TRIGGERS = new Set(["scheduler", "ingest_continue"]);
 
 interface PacingState {
   quietRuns: number;
+  failedRuns: number;
   /** The last scheduled run found something a healthy push path had not delivered. */
   foundMissed: boolean;
   /** The catch-up generation this account last ran in. */
@@ -69,24 +72,36 @@ export class AutoSyncPacing {
   ): void {
     const generation = this.generation;
     if (run.insertedEvents > 0 || run.hasMore) {
-      this.states.set(key, { quietRuns: 0, foundMissed: true, generation });
+      this.states.set(key, { quietRuns: 0, failedRuns: 0, foundMissed: true, generation });
       return;
     }
     if (run.trigger != null && !SCHEDULED_TRIGGERS.has(run.trigger)) {
       // Someone asked for this run (a manual sync, a watcher, a reconnect): start counting
       // quiet runs again rather than holding on to an earlier back-off.
-      this.states.set(key, { quietRuns: 0, foundMissed: false, generation });
+      this.states.set(key, { quietRuns: 0, failedRuns: 0, foundMissed: false, generation });
       return;
     }
     const quietRuns = Math.min(16, (this.states.get(key)?.quietRuns ?? 0) + 1);
-    this.states.set(key, { quietRuns, foundMissed: false, generation });
+    this.states.set(key, { quietRuns, failedRuns: 0, foundMissed: false, generation });
   }
 
-  /** Something happened on the account (an event, a failure): poll at the normal interval. */
+  /** Keep one normal retry before slowing down repeated failures. */
+  recordFailure(key: string): void {
+    const previous = this.states.get(key);
+    this.states.set(key, {
+      quietRuns: 0,
+      failedRuns: Math.min(16, (previous?.failedRuns ?? 0) + 1),
+      foundMissed: previous?.foundMissed ?? false,
+      generation: previous?.generation ?? 0,
+    });
+  }
+
+  /** New activity clears both idle and failure delays. */
   reset(key: string): void {
     const state = this.states.get(key);
     if (state) {
       state.quietRuns = 0;
+      state.failedRuns = 0;
     }
   }
 
@@ -99,6 +114,7 @@ export class AutoSyncPacing {
     this.generation += 1;
     for (const state of this.states.values()) {
       state.quietRuns = 0;
+      state.failedRuns = 0;
     }
   }
 
@@ -132,6 +148,10 @@ export class AutoSyncPacing {
           input.baseMs * AUTO_SYNC_PACING.safetyNetBaseMultiple,
         ) * factor
       );
+    }
+    if (state && state.failedRuns > 0) {
+      const retryMs = input.baseMs * 2 ** (state.failedRuns - 1);
+      return Math.max(input.baseMs, Math.min(AUTO_SYNC_PACING.failureRetryCapMs, retryMs));
     }
     const cap =
       input.push === "none" ? AUTO_SYNC_PACING.pollOnlyCap * factor : AUTO_SYNC_PACING.pushDownCap;

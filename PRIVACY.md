@@ -35,6 +35,10 @@ https://www.googleapis.com/auth/gmail.readonly
 
 Source builds can use a local Google OAuth desktop client JSON. Official Cued builds are waiting on Google OAuth approval before Gmail is presented as a normal no-credential user flow.
 
+## Diagnostic volume
+
+When diagnostics are enabled, the daemon samples repeated sync and helper diagnostics once an hour per event type and integration. It tracks distinct failure fingerprints separately. The last 256 sample keys stay in memory until the daemon restarts. These events cannot measure exact sync attempt counts. This limit does not apply to app launch, onboarding or update events. Use `cued telemetry disable` to turn off diagnostics.
+
 ## Deleting Local Data
 
 To remove Cued data from a machine:
