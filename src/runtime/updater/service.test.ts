@@ -1,12 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CuedDatabase } from "../../db/database.js";
 import {
   checkForUpdates,
   clearUpdateHelperPendingState,
   compareVersions,
+  installAvailableUpdate,
   isUpdateCheckDue,
   pickReleaseForChannel,
   renderUpdateHelperScript,
@@ -19,6 +20,7 @@ describe("updater service", () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) {
@@ -34,6 +36,60 @@ describe("updater service", () => {
     db.migrate();
     return db;
   }
+
+  it.each([
+    ["superseded", "0.3.0", /no longer current/],
+    ["withdrawn", null, /no longer current/],
+    ["offline with cached offer", "offline", /Could not verify/],
+  ] as const)("rejects a %s notification before downloading or stopping the daemon", async (_, version, error) => {
+    const db = createDb();
+    const app = join(dirname(db.dbPath), "Cued.app");
+    mkdirSync(join(app, "Contents/MacOS"), { recursive: true });
+    writeFileSync(join(app, "Contents/MacOS/CuedDaemon"), "");
+    writeFileSync(
+      join(app, "Contents/Info.plist"),
+      `<key>CFBundleIdentifier</key><string>so.cued.desktop</string>
+       <key>CFBundleExecutable</key><string>CuedDaemon</string>
+       <key>CFBundleName</key><string>Cued</string>`,
+    );
+    vi.stubEnv("CUED_APP_PATH", app);
+    vi.stubEnv("CUED_APP_VERSION", "0.1.0");
+    vi.stubEnv("CUED_RELEASE_CHANNEL", "stable");
+    const url = "https://example.com/release.tgz";
+    db.setUpdateReleaseState({
+      checkedAt: Date.now(),
+      channel: "stable",
+      currentVersion: "0.1.0",
+      latestVersion: "0.2.0",
+      availableVersion: "0.2.0",
+      releaseUrl: "https://example.com/release",
+      tarballUrl: url,
+      etag: null,
+    });
+    const releases = version
+      ? [
+          {
+            tag_name: `v${version}`,
+            prerelease: false,
+            html_url: "https://example.com/release",
+            assets: [{ name: "cued-macos-arm64.tar.gz", browser_download_url: url }],
+          },
+        ]
+      : [];
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(releases, { status: version === "offline" ? 503 : 200 }),
+      );
+    vi.stubGlobal("fetch", fetch);
+    try {
+      await expect(installAvailableUpdate(db, "0.2.0")).rejects.toThrow(error);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(db.getPendingRollbackState()).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
 
   it("compares semver releases including prereleases", () => {
     expect(compareVersions("0.2.0", "0.1.9")).toBeGreaterThan(0);

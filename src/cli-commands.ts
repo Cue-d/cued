@@ -90,7 +90,7 @@ Usage:
   cued setup
   cued update status
   cued update check [--force]
-  cued update install
+  cued update install [--expected-version <version>]
   cued cli install|status
   cued login-item enable|disable|status
   cued onboarding start|complete|snapshot|status [--refresh-managed] [--refresh-permissions]
@@ -293,9 +293,13 @@ export async function runCommand(): Promise<void> {
         return;
       }
       case "install": {
+        const expectedVersion = parseFlagValue(rest, "--expected-version");
+        if (rest.length && (rest.length !== 2 || !expectedVersion)) {
+          throw new Error("Usage: cued update install [--expected-version <version>]");
+        }
         const db = openCuedDatabase();
         try {
-          printJson(await installAvailableUpdate(db));
+          printJson(await installAvailableUpdate(db, expectedVersion));
         } finally {
           db.close();
         }
